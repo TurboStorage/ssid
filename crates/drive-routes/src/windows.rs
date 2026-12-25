@@ -721,8 +721,8 @@ mod silence {
         let mut info = vec![0u8; 52];
         info[..4].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
         info[8..12].copy_from_slice(&(10u32 << 16).to_le_bytes());
-        info[12..16].copy_from_slice(&(26100u32 << 16 | 9974).to_le_bytes());
-        assert_eq!(fixed_version(&info).as_deref(), Some("10.0.26100.9974"));
+        info[12..16].copy_from_slice(&(20000u32 << 16 | 1234).to_le_bytes());
+        assert_eq!(fixed_version(&info).as_deref(), Some("10.0.20000.1234"));
         assert_eq!((fixed_version(&info[..12]), fixed_version(&[0; 52])), (None, None));
     }
 

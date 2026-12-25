@@ -312,10 +312,10 @@ mod tests {
         sanitize[8..12].fill(0xFF);
         sanitize[12] = 60;
         let mut running = sanitize.clone();
-        running[..8].copy_from_slice(&[0x8F, 0x02, 2, 0, 2, 0, 0, 0]);
+        running[..8].copy_from_slice(&[0xBC, 0x02, 2, 0, 2, 0, 0, 0]);
         running[12..16].copy_from_slice(&60u32.to_le_bytes());
         let r = super::sanitize(&running);
-        assert_eq!((&r["running"], &r["failed"], &r["progress"], &r["estimateSeconds"], &r["status"]), (&json!(true), &json!(false), &json!(655), &json!(60), &json!("Running")));
+        assert_eq!((&r["running"], &r["failed"], &r["progress"], &r["estimateSeconds"], &r["status"]), (&json!(true), &json!(false), &json!(700), &json!(60), &json!("Running")));
         running[2] = 3;
         assert_eq!((&super::sanitize(&running)["running"], &super::sanitize(&running)["failed"]), (&json!(false), &json!(true)));
         let mut table = vec![0u8; 256];

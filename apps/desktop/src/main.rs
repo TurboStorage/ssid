@@ -4501,8 +4501,8 @@ mod tests {
         let errors = |slots, count| asked_logs(&identify(slots), health(count)).0.into_iter().filter(|(id, _)| *id == 1).collect::<Vec<_>>();
         assert_eq!(errors(255, 0), [], "an empty log is not asked for");
         assert_eq!(errors(255, 1), [(1, 64)], "one entry of 256");
-        assert_eq!(errors(3, 10_779), [(1, 256)], "the count runs on for the drive's whole life");
-        assert_eq!((errors(255, 10_779), errors(255, u128::MAX)), (vec![(1, 4096)], vec![(1, 4096)]));
+        assert_eq!(errors(3, 12_345), [(1, 256)], "the count runs on for the drive's whole life");
+        assert_eq!((errors(255, 12_345), errors(255, u128::MAX)), (vec![(1, 4096)], vec![(1, 4096)]));
         let (asked, logs) = asked_logs(&identify(255), Err("refused".into()));
         assert!(asked.iter().all(|(id, _)| *id != 1) && logs["errors"].is_err(), "without its count nothing is assumed");
         assert_eq!(asked_logs(&identify(255), health(0)).1["errors"], Ok(vec![]));
@@ -4599,7 +4599,7 @@ mod tests {
             (row.clone(), issued)
         };
         let (row, issued) = list(Ok((Route::RealtekFull, &page)), Some(Version(1, 32, 87)));
-        assert_eq!((&row["model"], &row["firmware"], &row["runToken"]), (&json!("Example E18 2TB"), &json!("EIFM31.2"), &Value::Null));
+        assert_eq!((&row["model"], &row["firmware"], &row["runToken"]), (&json!("Example E18 2TB"), &json!("EXAMPLE1"), &Value::Null));
         assert_eq!(row["usbBridge"], json!({"maker": "Realtek", "firmware": "1.32.87", "completeCommands": true, "tooOld": false}));
         assert_eq!(row["driver"]["experimental"], json!(!cfg!(windows)));
         let identity = lookup_token(&issued, row["controllerToken"].as_str().unwrap()).unwrap();
@@ -4613,7 +4613,7 @@ mod tests {
 
         let info = parse_identify(&page).unwrap();
         assert!(check_binding(&info, &identity).is_ok());
-        for change in [|info: &mut IdentifyInfo| info.serial = "55310000000000000002".into(), |info: &mut IdentifyInfo| info.firmware = "EIFM31.3".into(), |info: &mut IdentifyInfo| info.vendor_id = 0x144D] {
+        for change in [|info: &mut IdentifyInfo| info.serial = "55310000000000000002".into(), |info: &mut IdentifyInfo| info.firmware = "EXAMPLE9".into(), |info: &mut IdentifyInfo| info.vendor_id = 0x144D] {
             let mut other = info.clone();
             change(&mut other);
             assert!(check_binding(&other, &identity).is_err(), "another drive in the same enclosure");
@@ -4654,9 +4654,9 @@ mod tests {
     }
     #[test]
     fn the_flash_page_read_through_usb_decodes_as_in_a_slot() {
-        let read = ssid_service::dispatch_value(json!({"op": "ps_system", "page": page!("rtl9210-phison-page"), "hostMemoryMB": 0, "driveFirmware": "EIFM31.2"}));
+        let read = ssid_service::dispatch_value(json!({"op": "ps_system", "page": page!("rtl9210-phison-page"), "hostMemoryMB": 0, "driveFirmware": "EXAMPLE1"}));
         assert_eq!((&read["ok"], &read["channels"], &read["ces_per_channel"], &read["dies_per_ce"]), (&json!(true), &json!(8), &json!(4), &json!(1)));
-        assert_eq!((&read["settings"]["dramSizeMB"], &read["settings"]["blocksPerCe"], &read["settings"]["cycleLimit"]), (&json!(2048), &json!(2208), &json!(1500)));
+        assert_eq!((&read["settings"]["dramSizeMB"], &read["settings"]["blocksPerCe"], &read["settings"]["cycleLimit"]), (&json!(1024), &json!(2208), &json!(2000)));
         assert!(read["experimental"] != json!(true));
     }
     #[test]
@@ -4754,7 +4754,7 @@ mod tests {
         }, |identity| {
             asked.borrow_mut().push(identity.disk_number);
             let mut log = vec![0u8; 512];
-            log[..8].copy_from_slice(&[0x8F, 0x02, 2, 0, 2, 0, 0, 0]);
+            log[..8].copy_from_slice(&[0xBC, 0x02, 2, 0, 2, 0, 0, 0]);
             log[12..16].fill(0xFF);
             Ok(log)
         });
@@ -4767,7 +4767,7 @@ mod tests {
         assert!(!known.contains_key("gone"));
         let (token, state) = found.iter().next().unwrap();
         assert_eq!((found.len(), listed[token].disk_number), (1, 0));
-        assert_eq!((&state["running"], &state["progress"], &state["estimateSeconds"]), (&json!(true), &json!(655), &Value::Null));
+        assert_eq!((&state["running"], &state["progress"], &state["estimateSeconds"]), (&json!(true), &json!(700), &Value::Null));
     }
     #[test]
     fn a_drive_that_refuses_the_sanitize_log_is_asked_three_times() {

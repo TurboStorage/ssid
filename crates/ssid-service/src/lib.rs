@@ -977,22 +977,23 @@ mod tests {
     #[test]
     fn ps_system_reads_the_dramless_page_and_refuses_others() {
         let mut page = vec![0u8; 4096];
-        page[..14].copy_from_slice(&[16, 4, 4, 0x98, 0x80, 0x2F, 3, 16, 0x7E, 0x09, 0x98, 0x1C, 0x7E, 0x09]);
+        page[..14].copy_from_slice(&[16, 4, 4, 0x98, 0, 0, 3, 0, 0x7E, 0x09, 0x98, 0x1C, 0, 0]);
         page[0x0E..0x10].copy_from_slice(&[2, 4]);
-        page[0x16..0x18].copy_from_slice(&[0xB8, 0x0B]);
+        page[0x16..0x18].copy_from_slice(&2000u16.to_le_bytes());
         page[0x20..0x24].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
-        page[0x6A..0x72].copy_from_slice(&[0xB0, 0x04, 0x58, 0x02, 0x58, 0x02, 0x60, 0x09]);
+        page[0x6A..0x6C].copy_from_slice(&900u16.to_le_bytes());
+        page[0x70..0x72].copy_from_slice(&2000u16.to_le_bytes());
         page[0x190..0x196].copy_from_slice(b"PS5027");
-        page[0x19A..0x1A2].copy_from_slice(b"ERFM12.0");
+        page[0x19A..0x1A2].copy_from_slice(b"EXAMPLE2");
         let read = |page: &[u8]| dispatch_value(json!({"op": "ps_system", "page": page, "hostMemoryMB": 64}));
         let r = read(&page);
         assert_eq!(r["ok"], json!(true));
-        assert_eq!((&r["channels"], &r["ces_per_channel"], &r["firmware"]), (&json!(4), &json!(4), &json!("ERFM12.0")));
+        assert_eq!((&r["channels"], &r["ces_per_channel"], &r["firmware"]), (&json!(4), &json!(4), &json!("EXAMPLE2")));
         assert_eq!((&r["dies_per_ce"], &r["derived_die_count"]), (&json!(2), &json!(32)));
         assert_eq!(
             r["settings"],
-            json!({"layoutPage": true, "dramless": true, "dramType": null, "dramSizeMB": null, "dramMHz": null, "cpuMHz": 1200, "flashMTs": 2400, "nandMaker": "Kioxia / Toshiba", "nandFamily": "BiCS6, 162 layers, 1 Tb dies", "cellType": "TLC",
-                "blocksPerCe": 2430, "pagesPerBlock": 7320, "planesPerDie": 4, "cycleLimit": 3000, "hostMemoryMB": 64})
+            json!({"layoutPage": true, "dramless": true, "dramType": null, "dramSizeMB": null, "dramMHz": null, "cpuMHz": 900, "flashMTs": 2000, "nandMaker": "Kioxia / Toshiba", "nandFamily": "BiCS6, 162 layers, 1 Tb dies", "cellType": "TLC",
+                "blocksPerCe": 2430, "pagesPerBlock": 7320, "planesPerDie": 4, "cycleLimit": 2000, "hostMemoryMB": 64})
         );
         let mut unknown_layout = page.clone();
         unknown_layout[0x08] ^= 1;
@@ -1073,25 +1074,25 @@ mod tests {
     #[test]
     fn ps_system_reads_the_e18_page_with_its_own_offsets() {
         let mut page = vec![0u8; 4096];
-        page[..16].copy_from_slice(&[32, 8, 4, 0x2C, 0x40, 0x42, 0x2F, 0x52, 3, 0x10, 0x40, 0x08, 0xA0, 0x08, 0x21, 1]);
+        page[..16].copy_from_slice(&[32, 8, 4, 0x2C, 0, 0, 0, 0, 3, 0, 0x40, 0x08, 0xA0, 0x08, 0, 1]);
         page[0x18..0x1C].copy_from_slice(&[0xFF; 4]);
-        page[0x38..0x3A].copy_from_slice(&1000u16.to_le_bytes());
-        page[0x40..0x42].copy_from_slice(&1600u16.to_le_bytes());
+        page[0x38..0x3A].copy_from_slice(&900u16.to_le_bytes());
+        page[0x40..0x42].copy_from_slice(&1200u16.to_le_bytes());
         page[0x45] = 4;
-        page[0x48..0x4C].copy_from_slice(&2048u32.to_le_bytes());
+        page[0x48..0x4C].copy_from_slice(&1024u32.to_le_bytes());
         page[0x190..0x198].copy_from_slice(b"PS5018AA");
-        page[0x19A..0x1A2].copy_from_slice(b"EIFM31.2");
-        page[0x28C..0x28E].copy_from_slice(&1500u16.to_le_bytes());
-        page[0xB80..0xB82].copy_from_slice(&1600u16.to_le_bytes());
+        page[0x19A..0x1A2].copy_from_slice(b"EXAMPLE1");
+        page[0x28C..0x28E].copy_from_slice(&2000u16.to_le_bytes());
+        page[0xB80..0xB82].copy_from_slice(&1400u16.to_le_bytes());
         let read = |page: &[u8]| dispatch_value(json!({"op": "ps_system", "page": page, "hostMemoryMB": 0}));
         let r = read(&page);
-        assert_eq!((&r["ok"], &r["controller"], &r["firmware"]), (&json!(true), &json!("PS5018-E18"), &json!("EIFM31.2")));
+        assert_eq!((&r["ok"], &r["controller"], &r["firmware"]), (&json!(true), &json!("PS5018-E18"), &json!("EXAMPLE1")));
         assert_eq!((&r["channels"], &r["ces_per_channel"], &r["dies_per_ce"], &r["derived_die_count"]), (&json!(8), &json!(4), &json!(1), &json!(32)));
         assert_eq!(
             r["settings"],
-            json!({"layoutPage": true, "dramless": false, "cpuMHz": 1000, "flashMTs": 1600, "nandMaker": "Micron", "nandFamily": "B47R, 176 layers, 512 Gb dies",
-                "cellType": "TLC", "blocksPerCe": 2208, "pagesPerBlock": 2112, "planesPerDie": null, "cycleLimit": 1500,
-                "dramType": "DDR4", "dramSizeMB": 2048, "dramMHz": 1600, "hostMemoryMB": null})
+            json!({"layoutPage": true, "dramless": false, "cpuMHz": 900, "flashMTs": 1400, "nandMaker": "Micron", "nandFamily": "B47R, 176 layers, 512 Gb dies",
+                "cellType": "TLC", "blocksPerCe": 2208, "pagesPerBlock": 2112, "planesPerDie": null, "cycleLimit": 2000,
+                "dramType": "DDR4", "dramSizeMB": 1024, "dramMHz": 1200, "hostMemoryMB": null})
         );
         page[0x18] = 0xFE;
         assert_eq!((&read(&page)["ok"], &read(&page)["controller"]), (&json!(false), &json!("PS5018AA")));

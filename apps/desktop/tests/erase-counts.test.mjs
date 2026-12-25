@@ -6,14 +6,14 @@ const Erases = createRequire(import.meta.url)("../ui/erase-counts.js");
 const text = (counts) => Erases.explain(counts).join(" ");
 
 test("says what is counted and compares the average with the highest", () => {
-  const said = text({ unit: "super block", average: 66, min: 33, max: 126 });
+  const said = text({ unit: "super block", average: 50, min: 20, max: 90 });
   assert.match(said, /how often one super block has been erased/);
-  assert.match(said, /average is 66/);
-  assert.match(said, /most used super block is at 126, 1\.9 times the average/);
+  assert.match(said, /average is 50/);
+  assert.match(said, /most used super block is at 90, 1\.8 times the average/);
 });
 
 test("without a rating it claims nothing about the life left", () => {
-  const said = text({ unit: "block", average: 66, min: 33, max: 126, ratings: [{ value: null, by: "the flash maker" }, { value: 0, by: "the controller" }] });
+  const said = text({ unit: "block", average: 50, min: 20, max: 90, ratings: [{ value: null, by: "the flash maker" }, { value: 0, by: "the controller" }] });
   assert.match(said, /does not know how many erases this flash is rated for/);
   assert.doesNotMatch(said, /%/);
 });
@@ -27,7 +27,7 @@ test("with one or two ratings it gives the share of each and says whose number i
 });
 
 test("blocks used as fast cache are not measured against the rating", () => {
-  const said = text({ unit: "super block", average: 1900, min: 1797, max: 1952, cache: true, ratings: [{ value: 3000, by: "the flash maker" }] });
+  const said = text({ unit: "super block", average: 2000, min: 1900, max: 2100, cache: true, ratings: [{ value: 3000, by: "the flash maker" }] });
   assert.match(said, /one bit in each cell/);
   assert.doesNotMatch(said, /%/);
 });

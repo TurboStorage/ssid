@@ -74,8 +74,9 @@ You can also start `./ssid` without installing it. Then it shows the drive list,
 
 - A drive that does not share its flash layout shows only the standard data.
 - Windows does not tell the speed of a Thunderbolt cable, only the generation of both ends. Filters at the file system, such as virus scanners, are not listed.
-- The Linux reads of the Phison and Intel drives above were made through nvme-cli. This version sends the same commands itself, and that has not run on these drives yet.
-- On Linux the views for driver, connection, host memory and layers have only been tested with made-up data, and there is no screenshot button.
+- On Linux, version 0.1.0 has read a Phison E18 and a Phison E27T drive with its own code. The Intel 760p was read on Linux through nvme-cli only.
+- The Linux views for driver, connection, host memory, and filter drivers ran on those two drives, which have no filter drivers. The same views for USB, Thunderbolt, and SATA drives, and for layers such as encryption or RAID, were tested only with made-up data.
+- On Linux there is no screenshot button.
 - SATA drives show no SMART details.
 - Values come from the drive. SSID does not measure speed or clocks.
 - VLO's tools run on Windows only.
