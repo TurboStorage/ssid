@@ -120,7 +120,7 @@ impl Work {
 }
 
 static CURRENT: Mutex<Option<Arc<Work>>> = Mutex::new(None);
-const RUNNING: [&str; 3] = ["finding", "loading", "unpacking"];
+const RUNNING: [&str; 4] = ["finding", "checking", "loading", "unpacking"];
 
 pub fn progress() -> Value {
     let work = CURRENT.lock().ok().and_then(|current| current.clone());
@@ -168,12 +168,21 @@ pub fn start(data: PathBuf, which: String, url: String, with_program: bool) -> R
 fn model(data: &Path, source: &Source, work: &Work) -> Result<PathBuf, String> {
     let held = folder::hold(data)?.inside("cell")?.inside("models")?;
     let file = held.path().join(&source.name);
-    if std::fs::symlink_metadata(&file).is_ok_and(|info| info.is_file() && info.len() == source.size) {
+    if already_there(&file, source, work)? {
         return Ok(file);
     }
     let part = download(&held, source, work)?;
     std::fs::rename(&part, &file).map_err(|_| "The model could not be saved.".to_string())?;
     Ok(file)
+}
+
+/// A file from an earlier download counts only when its checksum is right too. Any other file is downloaded again.
+fn already_there(file: &Path, source: &Source, work: &Work) -> Result<bool, String> {
+    if !std::fs::symlink_metadata(file).is_ok_and(|info| info.is_file() && info.len() == source.size) {
+        return Ok(false);
+    }
+    let right = File::open(file).is_ok_and(|mut file| pass_on(&mut file, &mut std::io::sink(), source, work, "checking").is_ok());
+    if work.canceled.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(right) }
 }
 
 fn program(data: &Path, work: &Work) -> Result<PathBuf, String> {
@@ -220,11 +229,18 @@ fn download(held: &Held, source: &Source, work: &Work) -> Result<PathBuf, String
     Ok(part)
 }
 
+const STOPPED: &str = "The download was stopped.";
+
 fn copy(from: &mut impl Read, to: &mut impl Write, source: &Source, work: &Work) -> Result<(), String> {
+    pass_on(from, to, source, work, "loading")
+}
+
+/// Passes a file on and compares its size and checksum on the way.
+fn pass_on(from: &mut impl Read, to: &mut impl Write, source: &Source, work: &Work, stage: &str) -> Result<(), String> {
     let (mut hash, mut done, mut buffer) = (Sha256::new(), 0u64, vec![0u8; 256 * 1024]);
     loop {
         if work.canceled.load(Ordering::Relaxed) {
-            return Err("The download was stopped.".to_string());
+            return Err(STOPPED.to_string());
         }
         let read = from.read(&mut buffer).map_err(|_| "The connection broke off. Try again.".to_string())?;
         if read == 0 {
@@ -236,7 +252,7 @@ fn copy(from: &mut impl Read, to: &mut impl Write, source: &Source, work: &Work)
         }
         to.write_all(&buffer[..read]).map_err(|_| "The download could not be saved. The drive may be full.".to_string())?;
         hash.update(&buffer[..read]);
-        work.tell(json!({"stage": "loading", "what": source.name, "done": done, "total": source.size}));
+        work.tell(json!({"stage": stage, "what": source.name, "done": done, "total": source.size}));
     }
     let sum: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     if done != source.size || !sum.eq_ignore_ascii_case(&source.sha256) {
@@ -328,6 +344,27 @@ mod tests {
         let stopped = work();
         stopped.canceled.store(true, Ordering::Relaxed);
         assert_eq!(copy(&mut &b"abc"[..], &mut Vec::new(), &source(3), &stopped), Err("The download was stopped.".into()));
+    }
+
+    #[test]
+    fn a_file_that_is_already_there_needs_the_right_checksum_too() {
+        let dir = scratch("there");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.gguf");
+        let there = |work: &Work| already_there(&file, &source(3), work);
+        assert_eq!(there(&work()), Ok(false));
+        for (held, right) in [("abc", true), ("abd", false), ("abcd", false), ("", false)] {
+            std::fs::write(&file, held).unwrap();
+            assert_eq!(there(&work()), Ok(right), "{held}");
+        }
+        std::fs::write(&file, "abc").unwrap();
+        let (told, stopped) = (work(), work());
+        there(&told).unwrap();
+        assert_eq!(told.now.lock().unwrap()["stage"], "checking");
+        stopped.canceled.store(true, Ordering::Relaxed);
+        assert_eq!(there(&stopped), Err(STOPPED.into()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"abc", "a check leaves the file as it is");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Drives in USB enclosures
 
-SSID goes by the chip in the enclosure.
+SSID goes by the chip in the enclosure. "Experimental" means SSID has had too little testing on that chip, so its values can still be wrong.
 
 | Chip | What SSID reads | Tested |
 |---|---|---|

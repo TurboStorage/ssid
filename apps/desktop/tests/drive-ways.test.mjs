@@ -54,6 +54,36 @@ test("host memory says what is asked, whether it is on, and how much came", () =
   assert.equal(Ways.hostMemory(drive, checked({ on: false, source: "drive" }, 0, 0)).name, "Not used");
 });
 
+test("BitLocker in plain words", () => {
+  const disk = (...volumes) => ({ driveLetters: ["C"], bitlockerVolumes: volumes.map((v) => ({ mountPoint: "C:", ...v })) }), one = (v) => Ways.bitlocker(disk(v));
+  const done = { volumeStatus: "FullyEncrypted", protectionStatus: "On", lockStatus: "Unlocked", encryptionPercentage: 100, encryptionMethod: "XtsAes128" };
+  for (const [volume, words, tone] of [
+    [done, "C: Encrypted, protection on, XTS-AES 128", "on"],
+    [{ ...done, protectionStatus: "Off" }, "C: Encrypted, protection off, XTS-AES 128", "warn"],
+    [{ ...done, encryptionMethod: "Hardware" }, "C: Encrypted, protection on, by the drive itself", "on"],
+    [{ volumeStatus: "FullyDecrypted", protectionStatus: "Off", lockStatus: "Unlocked", encryptionPercentage: 0, encryptionMethod: "None" }, "C: Not encrypted", "no"],
+    [{ ...done, volumeStatus: "EncryptionInProgress", protectionStatus: "Off", encryptionPercentage: 45 }, "C: Being encrypted, 45% encrypted, protection off", "warn"],
+    [{ ...done, volumeStatus: "DecryptionPaused", protectionStatus: "Off", encryptionPercentage: 45 }, "C: Decryption paused, 45% encrypted, protection off", "warn"],
+    [{ volumeStatus: "", protectionStatus: "Unknown", lockStatus: "Locked", encryptionPercentage: null, encryptionMethod: "" }, "C: Encrypted and locked", "on"],
+    [{ volumeStatus: "Unknown", reason: "administrator-required" }, "C: Needs administrator rights", "none"],
+    [{ volumeStatus: "Unknown", reason: "unknown" }, "C: Unknown", "none"],
+  ]) assert.deepEqual([one(volume), Ways.bitlockerTone(one(volume))], [words, tone]);
+  assert.equal(Ways.bitlocker({ driveLetters: ["C", "D"], bitlockerVolumes: [{ mountPoint: "C:", ...done }, { mountPoint: "D:", volumeStatus: "FullyDecrypted" }] }), "C: Encrypted, protection on, XTS-AES 128; D: Not encrypted");
+  assert.equal(Ways.bitlocker({ driveLetters: [], bitlockerVolumes: [] }), "No volume with a drive letter");
+  assert.equal(Ways.bitlockerTone("No volume with a drive letter"), "none");
+});
+
+test("the row in the drive's details follows the check", () => {
+  const row = (name, text) => ({ firstChild: { textContent: name }, lastChild: { textContent: text } });
+  const disk = { bus: "NVMe", controllerToken: "a", linuxDevice: "/dev/nvme0n1", hostMemory: { wantedKiB: 65536, leastKiB: 16384 } };
+  const rows = [row("Storage driver", "nvme"), row("Host memory", Ways.hostMemoryLine(disk)), row("Health", "Healthy")];
+  assert.ok(rows[1].lastChild.textContent.startsWith("Not read yet. "));
+  Ways.tellHostMemory(rows, disk, { nvmeDetail: { controller: { hostMemoryPreferredKiB: 65536, hostMemoryMinimumKiB: 16384 }, hostMemory: { on: true, gotKiB: 65536, pieces: 1, source: "drive" } } });
+  assert.deepEqual(rows.map((r) => r.lastChild.textContent), ["nvme", "On, 64 MB. Asks for 64 MB, needs at least 16 MB. It got 64 MB, by the drive's own answer.", "Healthy"]);
+  Ways.tellHostMemory(rows, disk, { nvmeDetail: { controller: { hostMemoryPreferredKiB: 0 } } });
+  assert.equal(rows[1].lastChild.textContent, "Not used. The drive asks for no computer memory.");
+});
+
 test("over USB the drive's answer and what USB cannot do are kept apart", () => {
   const drive = { ...usb(10000, 1, "USB 3.2 Gen 2"), controllerToken: "t" };
   assert.equal(Ways.hostMemory(drive, checked({ on: false, source: "drive" })).note, "Asks for 64 MB, needs at least 16 MB. The drive says it is off. Over USB a drive has no way to the computer's memory.");
@@ -80,4 +110,9 @@ test("both drivers are named with version and maker", () => {
   const linux = { driver: { short: "nvme", path: "NVMe.", service: "nvme", version: "kernel 6.18", maker: "Linux kernel", disk: { service: "nvme", version: "kernel 6.18", maker: "Linux kernel" } } };
   assert.equal(Ways.driver(linux).detail, "Controller: nvme kernel 6.18, Linux kernel. It serves the disk too.");
   assert.equal(Ways.driver({}).name, "Not known");
+});
+
+test("a controller nobody has a flash read for is not sent to a tool", () => {
+  for (const disk of [{ pciController: "15B7:5030" }, { pciController: "14A4:35F1", boardController: "1B4B:1092" }, { pciController: "1b4b:1093" }]) assert.equal(Ways.noFlashRead(disk), true, JSON.stringify(disk));
+  for (const disk of [{}, { pciController: "1B4B:1160" }, { pciController: "1987:5018" }, { pciController: "8086:F1A6", boardController: "126F:2262" }]) assert.equal(Ways.noFlashRead(disk), false, JSON.stringify(disk));
 });

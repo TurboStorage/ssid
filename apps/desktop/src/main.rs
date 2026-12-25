@@ -147,7 +147,7 @@ $disks = @($enumerated | ForEach-Object {
         boot = [bool]$disk.IsBoot
         system = [bool]$disk.IsSystem
         serialReported = -not [string]::IsNullOrWhiteSpace($disk.SerialNumber)
-        privateId = [string]$disk.UniqueId
+        privateId = $(if ([string]$disk.UniqueId) { ('{0} {1}' -f $disk.UniqueId, $cimDisk.PNPDeviceID).Trim() } else { '' })
     }
 })
 [pscustomobject]@{
@@ -200,7 +200,7 @@ $disks = @($enumerated | ForEach-Object {
         driveLetters = $driveLetters
         boot = [bool]$disk.IsBoot
         system = [bool]$disk.IsSystem
-        privateId = [string]$disk.UniqueId
+        privateId = $(if ([string]$disk.UniqueId) { ('{0} {1}' -f $disk.UniqueId, $cimDisk.PNPDeviceID).Trim() } else { '' })
     }
 })
 [pscustomobject]@{
@@ -222,9 +222,18 @@ struct CachedIdentity {
     private_id: String,
     /// The NVMe drive inside a USB adapter that passes complete NVMe commands.
     inner: Option<InnerDrive>,
+    /// Windows' own answers about the disk when it was listed. With it one direct question confirms the drive.
+    seal: Option<drive_routes::Seal>,
 }
 
 impl CachedIdentity {
+    /// Keeps the disk's seal only when it was the same before and after the list was made. A drive that was swapped in
+    /// between gets none.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn sealed(mut self, before: &[drive_routes::Seal], after: &[drive_routes::Seal]) -> Self {
+        self.seal = after.iter().find(|seal| u64::from(seal.number) == self.disk_number && seal.belongs_to(self.size_bytes, &self.private_id) && before.contains(seal)).cloned();
+        self
+    }
     /// SSID can send this drive's controller its own reads.
     fn sees_controller(&self) -> bool {
         self.bus == "NVMe" || self.inner.is_some()
@@ -789,6 +798,7 @@ fn candidate_identity(
         drive_letters: row_letters(row),
         private_id,
         inner: None,
+        seal: None,
     })
 }
 
@@ -848,6 +858,9 @@ fn add_drive_facts(inventory: &mut Value, issued: &mut HashMap<String, CachedIde
         describe_driver(row, &drive.driver);
         describe_cable(row, drive.cable());
         describe_filters(row, drive.filters());
+        if on_sata(row, &drive.driver) {
+            describe_ata(row, drive.ata(drive_routes::frames::AtaRead::SmartData));
+        }
         if row.get("controllerToken").is_none() && !usb {
             continue;
         }
@@ -873,6 +886,34 @@ fn add_drive_facts(inventory: &mut Value, issued: &mut HashMap<String, CachedIde
     }
 }
 
+/// The SMART values of a SATA drive. The standard fixes the table and leaves the meaning of its rows to the makers.
+#[cfg_attr(all(not(windows), not(target_os = "linux")), allow(dead_code))]
+fn ata_values(sector: &[u8]) -> Option<Value> {
+    use drive_routes::ata;
+    let rows = ata::attributes(sector)?;
+    let table: Vec<Value> = rows.iter().map(|row| json!({"id": row.id, "name": ata::name(row.id), "value": row.value, "worst": row.worst, "raw": row.raw})).collect();
+    Some(json!({"temperatureC": ata::temperature(&rows), "powerOnHours": ata::hours(&rows), "powerCycles": ata::count(&rows, 12), "remapped": ata::count(&rows, 5), "attributes": table}))
+}
+
+/// The answer to the SMART question in the drive's row: its values, or why there are none.
+#[cfg_attr(all(not(windows), not(target_os = "linux")), allow(dead_code))]
+fn describe_ata(row: &mut Value, answer: Result<(drive_routes::Route, Vec<u8>), drive_routes::Refusal>) {
+    match answer {
+        Ok((route, sector)) => {
+            row["ata"] = ata_values(&sector).unwrap_or(Value::Null);
+            row["driver"]["route"] = json!(route.name());
+            row["driver"]["experimental"] = json!(!route.proven());
+        }
+        Err(refusal) => row["driver"]["reason"] = json!(refusal.to_string()),
+    }
+}
+
+/// Whether a drive sits on a SATA port of its own. A drive behind a USB adapter is asked nothing here.
+#[cfg_attr(all(not(windows), not(target_os = "linux")), allow(dead_code))]
+fn on_sata(row: &Value, driver: &drive_routes::Driver) -> bool {
+    matches!(row["bus"].as_str(), Some("SATA" | "ATA")) && driver.usb.is_none()
+}
+
 /// The driver behind each drive, and what a drive in a USB adapter says about itself. An NVMe drive's own pages are
 /// read when it is checked.
 #[cfg(target_os = "linux")]
@@ -889,6 +930,8 @@ fn add_drive_facts(inventory: &mut Value, issued: &mut HashMap<String, CachedIde
             if let Ok((_, reply)) = drive.read(Command::Log { id: 2, length: 512 }) {
                 linux_health(row, reply.data);
             }
+        } else if on_sata(row, &drive.driver) {
+            describe_ata(row, drive.ata(drive_routes::frames::AtaRead::SmartData));
         } else if drive_routes::bridge::chip(&drive.driver).is_some() {
             let mut route = drive.found().map(|found| (found.route, found.controller)).map_err(|refusal| refusal.to_string());
             let health = drive.read(Command::Log { id: 2, length: 512 });
@@ -1018,10 +1061,17 @@ fn describe_bridge(row: &mut Value, driver: &drive_routes::Driver, found: Result
 
 fn live_inventory_internal() -> Result<Value, String> {
     let _guard = READ_LOCK.lock().map_err(|_| "Live inventory is unavailable.".to_string())?;
+    #[cfg(windows)]
+    let before = drive_routes::seals();
     let raw = run_fixed_inventory_raw()?;
     let generation = TOKEN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg_attr(all(not(windows), not(target_os = "linux")), allow(unused_mut))]
     let (mut sanitized, mut issued) = prepare_inventory(raw, generation);
+    #[cfg(windows)]
+    {
+        let after = drive_routes::seals();
+        issued = issued.into_iter().map(|(token, identity)| (token, identity.sealed(&before, &after))).collect();
+    }
     #[cfg(any(windows, target_os = "linux"))]
     add_drive_facts(&mut sanitized, &mut issued);
     if let Ok(mut cache) = token_cache().lock() {
@@ -1050,14 +1100,15 @@ async fn ssid_live_inventory() -> Result<Value, String> {
         .map_err(|_| if cfg!(windows) { "Windows live inventory task failed." } else { "Live inventory task failed." }.to_string())?
 }
 
-/// One health log for each listed NVMe drive, by token. A drive that is no longer the listed one, or does not answer, is left out.
+/// One health log for each listed NVMe drive, by token. A drive that is no longer the listed one, does not answer, or answers with
+/// a page that cannot be a health log is left out, so its last good values stay.
 fn health_logs(listed: &HashMap<String, CachedIdentity>, still_there: impl Fn(&CachedIdentity) -> bool, read: impl Fn(&CachedIdentity) -> Result<Vec<u8>, String>) -> serde_json::Map<String, Value> {
     let mut found = serde_json::Map::new();
     for (token, identity) in listed.iter().filter(|(_, identity)| identity.sees_controller()) {
         if !still_there(identity) {
             continue;
         }
-        if let Ok(log) = read(identity) {
+        if let Some(log) = read(identity).ok().filter(|log| drive_routes::pages::is_health(log)) {
             let mut decoded = ssid_service::dispatch_value(json!({"op": "nvme_logs", "smart": log}));
             if decoded["smart"]["ok"] == true {
                 found.insert(token.clone(), decoded["smart"].take());
@@ -1254,7 +1305,18 @@ fn validate_snapshot(disks: &[Value], identity: &CachedIdentity) -> Result<(), S
     Ok(())
 }
 
+/// The seal of the disk is still the one from the list.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn confirm_seal(then: &drive_routes::Seal, now: Option<drive_routes::Seal>) -> Result<(), String> {
+    if now.as_ref() == Some(then) { Ok(()) } else { Err("Selected controller no longer matches live inventory.".to_string()) }
+}
+
+/// Asked before and after every read: the disk is still the drive that was listed.
 fn revalidate_identity(identity: &CachedIdentity) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(seal) = &identity.seal {
+        return confirm_seal(seal, drive_routes::seal(seal.number));
+    }
     let raw = run_fixed_identity_raw()?;
     let disks = raw
         .get("disks")
@@ -1495,7 +1557,7 @@ fn parse_tcg_discovery(data: &[u8]) -> Result<TcgDiscovery, String> {
     }
     Ok(out)
 }
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn security_in_cdb(protocol: u8, spsp: u16, length: u16) -> [u8; 16] {
     let mut cdb = [0u8; 16];
     cdb[0] = 0xA2; cdb[1] = protocol; cdb[2..4].copy_from_slice(&spsp.to_be_bytes()); cdb[6..10].copy_from_slice(&(length as u32).to_be_bytes()); cdb
@@ -1520,6 +1582,27 @@ fn spti_request(cdb: &[u8], send: Option<&[u8]>, length: usize) -> (Vec<u8>, usi
     }
     (buf, data_off)
 }
+/// The last look at a security request before Windows sends it. Only two standard questions and the six steps of the
+/// Phison page read get through. Every word is written out here again, apart from where the request is built, so that a change
+/// in one place alone is refused. The same opcode with other words could be something else than a read.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn known_security_request(buf: &[u8], data_off: usize) -> bool {
+    let (Some(cdb), Some(data)) = (buf.get(36..48), buf.get(data_off..)) else { return false };
+    let length = u32::from_be_bytes([cdb[6], cdb[7], cdb[8], cdb[9]]) as usize;
+    if buf[6] != 12 || data.len() != length || read_u32_le(buf, 12) != Ok(length as u32) || [cdb[4], cdb[5], cdb[10], cdb[11]] != [0; 4] {
+        return false;
+    }
+    let words: Vec<u32> = data.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect();
+    match (buf[8], cdb[0], cdb[1], u16::from_be_bytes([cdb[2], cdb[3]]), length) {
+        (1, 0xA2, 0x00, 0x0000, 512) | (1, 0xA2, 0x01, 0x0001, 2048) | (1, 0xA2, 0xFE, 0x00C2, 4096) | (1, 0xA2, 0xFE, 0x00C3, 16) => true,
+        (0, 0xB5, 0xFE, 0x00C0, 64) => [
+            [0xD0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFAEF_FE6F, 0, 0xD291_0000],
+            [0xD2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x400, 0, 0x80, 0, 0, 0x0972_0000],
+        ].iter().any(|known| words == known),
+        (0, 0xB5, 0xFE, 0x00C1, 512) => data.iter().all(|byte| *byte == 0),
+        _ => false,
+    }
+}
 #[cfg(windows)]
 fn open_drive_for_pass_through(disk_number: u64) -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new().read(true).access_mode(0xC000_0000).share_mode(3).open(format!(r"\\.\PhysicalDrive{disk_number}")).map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "administrator-required".to_string() } else { "Unable to open the selected physical drive.".to_string() })
@@ -1527,6 +1610,7 @@ fn open_drive_for_pass_through(disk_number: u64) -> Result<std::fs::File, String
 #[cfg(windows)]
 fn spti_transfer(file: &std::fs::File, cdb: &[u8], send: Option<&[u8]>, length: usize, what: &str) -> Result<Vec<u8>, String> {
     let (mut buf, data_off) = spti_request(cdb, send, length);
+    if !known_security_request(&buf, data_off) { return Err(format!("{what} request is none of SSID's reads.")); }
     let mut returned: u32 = 0;
     let status = unsafe { DeviceIoControl(file.as_raw_handle() as *mut std::ffi::c_void, IOCTL_SCSI_PASS_THROUGH, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len() as u32, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len() as u32, &mut returned, std::ptr::null_mut()) };
     if status == 0 { let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0); if code == 5 || code == 1314 { return Err("administrator-required".to_string()); } return Err(format!("{what} request failed.")); }
@@ -1547,8 +1631,8 @@ fn spti_security_in(disk_number: u64, cdb: &[u8; 16], length: usize) -> Result<V
 struct PsStep { cdb: [u8; 12], send: Option<Vec<u8>>, length: usize }
 
 /// The fixed six steps. A 64-byte command block goes out first, then its data phase, then a 16-byte
-/// completion comes back. The first command carries 512 zero bytes and must precede the page read.
-/// Neither command unlocks the controller or changes user data.
+/// completion comes back. The first command is a fixed request that the controller wants right before the page read: a fixed
+/// number, its check value and 512 zero bytes. The controller's locked pages stay locked after it.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ps_system_steps() -> [PsStep; 6] {
     let block = |bytes: &[(usize, u8)]| { let mut block = vec![0u8; 64]; for (offset, value) in bytes { block[*offset] = *value; } block };
@@ -1630,15 +1714,6 @@ fn read_hardware_encryption(identity: &CachedIdentity, identify: &[u8]) -> Value
         return unknown_hardware_encryption("The drive does not support Security Receive.");
     }
     if let Err(e) = revalidate_identity(identity) { return unknown_hardware_encryption(&e); }
-    let inventory = match run_fixed_identity_raw() {
-        Ok(v) => v,
-        Err(e) => return unknown_hardware_encryption(&e),
-    };
-    let disks: &[Value] = match inventory.get("disks").and_then(Value::as_array) {
-        Some(disks) => disks,
-        None => return unknown_hardware_encryption("The list of drives could not be read again."),
-    };
-    if let Err(e) = validate_snapshot(disks, identity) { return unknown_hardware_encryption(&e); }
     let result = (|| -> Result<TcgDiscovery, String> {
         let list = security_read(identity, 0, 0, 512)?;
         let protocols = parse_security_protocol_list(&list)?;
@@ -1959,20 +2034,6 @@ fn read_smi_components(identity: &CachedIdentity) -> Value {
     if let Err(e) = revalidate_identity(identity) {
         return unavailable(&e);
     }
-    let inventory = match run_fixed_identity_raw() {
-        Ok(v) => v,
-        Err(e) => return unavailable(&e),
-    };
-    let disks: &[Value] = match inventory.get("disks").and_then(Value::as_array) {
-        Some(disks) => disks,
-        None => return unavailable("inventory-disks-missing"),
-    };
-    if let Err(e) = validate_snapshot(disks, identity) {
-        return unavailable(&e);
-    }
-    if !disks.iter().any(|row| row_matches(row, identity)) {
-        return unavailable("identity-not-in-inventory");
-    }
     if let PageRead::Phison { tested } = kind {
         let page = phison_page(identity, tested);
         let host_memory = read_identify_page(identity).ok().and_then(|(_, id)| read_u32_le(&id, 272).ok()).map(|units| units / 256);
@@ -2099,6 +2160,11 @@ fn detail_features(identify: &[u8]) -> Vec<(u32, usize)> {
     list
 }
 
+/// Whether the drive says it has a UUID List (Controller Attributes, bit 9). No other drive is asked for one.
+fn has_uuid_list(identify: &[u8]) -> bool {
+    identify[97] & 0x02 != 0
+}
+
 /// The logs worth reading on this drive: name, page and length. Optional ones only when the drive says it has them.
 /// The error log is not among them, because its length depends on what the health page says.
 fn detail_logs(identify: &[u8]) -> Vec<(&'static str, u32, usize)> {
@@ -2160,6 +2226,12 @@ fn read_nvme_detail(identity: &CachedIdentity, identify: &[u8]) -> Value {
         if let Ok((_, reply)) = drive.read(Command::IdentifyNamespace { nsid }) {
             request["namespace"] = json!(reply.data);
         }
+        // A card in a slot answers this itself. Through a USB adapter it is not asked.
+        if has_uuid_list(identify) && identity.inner.is_none() {
+            if let Ok((_, reply)) = drive.read(Command::UuidList) {
+                request["uuids"] = json!(reply.data);
+            }
+        }
         for (key, page) in standard_logs(identify, |_| true, |id, length| routed_log(&mut drive, id, length)) {
             if let Ok(page) = page {
                 request[key] = json!(page);
@@ -2176,6 +2248,11 @@ fn read_nvme_detail(identity: &CachedIdentity, identify: &[u8]) -> Value {
         let disk = identity.disk_number;
         if let Ok(page) = linux_nvme_read(disk, "id-ns", &[format!("--namespace-id={}", linux_nsid(disk))], 4096) {
             request["namespace"] = json!(page);
+        }
+        if has_uuid_list(identify) {
+            if let Ok(page) = linux_nvme_read(disk, "id-uuid", &[], 4096) {
+                request["uuids"] = json!(page);
+            }
         }
         for (key, page) in standard_logs(identify, |_| true, |id, length| read_nvme_log(disk, id, length)) {
             if let Ok(page) = page {
@@ -2215,6 +2292,16 @@ fn linux_feature_value(text: &str) -> Option<u32> {
     u32::from_str_radix(&digits, 16).ok()
 }
 
+/// A log for the decoder, or why there is none. A health page of zeros would decode as a new drive at -273 degrees.
+#[cfg_attr(all(not(windows), not(target_os = "linux")), allow(dead_code))]
+fn log_or_reason(key: &str, page: Result<Vec<u8>, String>) -> Value {
+    match page {
+        Ok(log) if key == "health" && !drive_routes::pages::is_health(&log) => json!({"error": "The drive answered with a page that is no health log."}),
+        Ok(log) => json!(log),
+        Err(e) => json!({"error": e}),
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 fn read_standard_logs(identity: &CachedIdentity, identify: &[u8]) -> Value {
     if !identity.sees_controller() || identify.len() != 4096 {
@@ -2225,10 +2312,7 @@ fn read_standard_logs(identity: &CachedIdentity, identify: &[u8]) -> Value {
     }
     let mut request = json!({"op": "nvme_logs", "errorSlots": error_slots(identify)});
     for (key, page) in standard_logs(identify, |name| !matches!(name, "sanitize" | "supportedLogs"), |id, length| drive_log(identity, id, length)) {
-        request[if key == "health" { "smart" } else { key }] = match page {
-            Ok(log) => json!(log),
-            Err(e) => json!({"error": e}),
-        };
+        request[if key == "health" { "smart" } else { key }] = log_or_reason(key, page);
     }
     if let Err(e) = revalidate_identity(identity) {
         return json!({"ok": false, "error": e});
@@ -3166,7 +3250,7 @@ async fn ssid_capture_controller(
                 let text = |key: &str| row_str(&row, key).unwrap_or_default();
                 let identity = CachedIdentity {
                     disk_number: 0, model: text("model"), firmware: text("firmware"), pci_controller: text("pciController"), bus: text("bus"),
-                    size_bytes: row["sizeBytes"].as_i64().unwrap_or(0), drive_letters: Vec::new(), private_id: String::new(), inner: None,
+                    size_bytes: row["sizeBytes"].as_i64().unwrap_or(0), drive_letters: Vec::new(), private_id: String::new(), inner: None, seal: None,
                 };
                 (identity, parse_identify(&payload)?, payload)
             }
@@ -3315,6 +3399,19 @@ fn save_report(dir: &std::path::Path, name: &str, contents: &str) -> Result<std:
         return Err("Invalid report extension.".to_string());
     }
     save_new_file(dir, name, contents.as_bytes())
+}
+
+/// A picture of the window, under a name SSID made.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn save_picture(dir: &std::path::Path, name: &str, png: &[u8]) -> Result<std::path::PathBuf, String> {
+    if png.len() > 64 * 1024 * 1024 || !png.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Err("This is not a picture.".to_string());
+    }
+    let plain = name.strip_prefix("SSID-").and_then(|rest| rest.strip_suffix(".png")).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'));
+    if !plain {
+        return Err("Invalid picture filename.".to_string());
+    }
+    save_new_file(dir, name, png)
 }
 
 /// Writes a file that only this account can read, and never over one that is there.
@@ -4034,9 +4131,10 @@ async fn ssid_tool_run(app: tauri::AppHandle, token: String, key: String) -> Res
 
 /// A PNG of this window's page as base64 text. The size may be taller than the window for a long page.
 #[tauri::command]
-async fn ssid_screenshot(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<String, String> {
+async fn ssid_screenshot(window: tauri::WebviewWindow, width: u32, height: u32, whole: bool) -> Result<String, String> {
     #[cfg(windows)]
     {
+        let _ = whole;
         use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
         use windows_core::HSTRING;
         let failed = || "The picture could not be taken.".to_string();
@@ -4068,10 +4166,53 @@ async fn ssid_screenshot(window: tauri::WebviewWindow, width: u32, height: u32) 
             .flatten()
             .ok_or_else(failed)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = (window, width, height);
-        Err("Pictures are taken on Windows only.".to_string())
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+        let failed = || "The picture could not be taken.".to_string();
+        if !(200..=8000).contains(&width) || !(200..=20000).contains(&height) {
+            return Err(failed());
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+        window
+            .with_webview(move |webview| {
+                let region = if whole { SnapshotRegion::FullDocument } else { SnapshotRegion::Visible };
+                webview.inner().snapshot(region, SnapshotOptions::NONE, None::<&webkit2gtk::gio::Cancellable>, move |picture| {
+                    let mut png = Vec::new();
+                    let written = picture.ok().and_then(|picture| picture.write_to_png(&mut png).ok());
+                    let _ = sender.send(written.map(|_| png));
+                });
+            })
+            .map_err(|_| failed())?;
+        tauri::async_runtime::spawn_blocking(move || receiver.recv_timeout(std::time::Duration::from_secs(20)))
+            .await
+            .map_err(|_| failed())?
+            .ok()
+            .flatten()
+            .map(|png| STANDARD.encode(png))
+            .ok_or_else(failed)
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = (window, width, height, whole);
+        Err("Pictures are taken on Windows and Linux only.".to_string())
+    }
+}
+
+/// Where the picture was saved. The window on Windows saves pictures as a download of its own.
+#[tauri::command]
+fn ssid_save_picture(name: String, data: String, app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let png = STANDARD.decode(data).map_err(|_| "This is not a picture.".to_string())?;
+        save_picture(&downloads_folder(&app)?, &name, &png).map(|path| path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, data, app);
+        Err("Picture saving is only available on Linux.".to_string())
     }
 }
 
@@ -4288,6 +4429,7 @@ fn main() {
             ssid_capture_controller,
             ssid_capture_inventory,
             ssid_save_report,
+            ssid_save_picture,
             ssid_open_vlo_download,
             ssid_tools,
             ssid_is_admin,
@@ -4452,6 +4594,20 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn a_picture_is_saved_only_as_a_picture() {
+        let dir = folder::tests::scratch("pictures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        let saved = save_picture(&dir, "SSID-2026-12-25-120000.png", &png).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), png);
+        assert!(save_picture(&dir, "SSID-2026-12-25-120000.png", &png).is_err(), "never over one that is there");
+        assert!(save_picture(&dir, "SSID-1.png", b"<html>").is_err());
+        for name in ["SSID-.png", "SSID-../1.png", "SSID-1.png.sh", "a.png", "SSID-1.exe"] {
+            assert!(save_picture(&dir, name, &png).is_err(), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn root_is_not_led_away_by_another_accounts_link() {
@@ -4506,6 +4662,15 @@ mod tests {
         let (asked, logs) = asked_logs(&identify(255), Err("refused".into()));
         assert!(asked.iter().all(|(id, _)| *id != 1) && logs["errors"].is_err(), "without its count nothing is assumed");
         assert_eq!(asked_logs(&identify(255), health(0)).1["errors"], Ok(vec![]));
+    }
+    #[test]
+    fn only_a_drive_that_names_a_uuid_list_is_asked_for_it() {
+        let mut page = vec![0u8; 4096];
+        assert!(!has_uuid_list(&page));
+        page[96..100].copy_from_slice(&(!(1u32 << 9)).to_le_bytes());
+        assert!(!has_uuid_list(&page), "every other attribute is something else");
+        page[96..100].copy_from_slice(&(1u32 << 9).to_le_bytes());
+        assert!(has_uuid_list(&page));
     }
     #[test]
     fn every_log_is_one_command_from_its_start() {
@@ -4808,6 +4973,62 @@ mod tests {
         assert!(lookup_token(&cache, "nvme-3-99").is_none());
         assert!(lookup_token(&cache, "nvme-3-3").is_some());
     }
+    /// Made-up numbers in the table of the standard.
+    #[test]
+    fn sata_values_are_named_where_makers_agree() {
+        let mut sector = vec![0u8; 512];
+        for (index, (id, value, raw)) in [(5u8, 100u8, 3u64), (9, 98, 1000), (12, 99, 100), (177, 95, 42), (194, 65, 0x0028_0014_0023)].into_iter().enumerate() {
+            let entry = &mut sector[2 + index * 12..14 + index * 12];
+            (entry[0], entry[3], entry[4]) = (id, value, value);
+            entry[5..11].copy_from_slice(&raw.to_le_bytes()[..6]);
+        }
+        assert_eq!(ata_values(&sector), None, "without its checksum the table is not believed");
+        sector[511] = 0u8.wrapping_sub(sector.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+        let read = ata_values(&sector).unwrap();
+        assert_eq!((&read["temperatureC"], &read["powerOnHours"], &read["powerCycles"], &read["remapped"]), (&json!(35), &json!(1000), &json!(100), &json!(3)));
+        assert_eq!((&read["attributes"][0], &read["attributes"][3]["name"]), (&json!({"id": 5, "name": "Remapped sectors", "value": 100, "worst": 100, "raw": 3}), &Value::Null));
+        let mut row = json!({"bus": "SATA", "driver": {}});
+        describe_ata(&mut row, Ok((drive_routes::Route::ScsiToAta, sector)));
+        assert_eq!((&row["ata"]["powerOnHours"], &row["driver"]["experimental"]), (&json!(1000), &json!(true)));
+        describe_ata(&mut row, Err(drive_routes::Refusal::AdapterSilent));
+        let usb = drive_routes::Driver { usb: Some((0x0BDA, 0x9210)), ..Default::default() };
+        assert!(on_sata(&row, &Default::default()) && !on_sata(&row, &usb) && !on_sata(&json!({"bus": "USB"}), &Default::default()));
+    }
+    /// Any change in what Windows says about the disk ends the reads, and a seal of another disk is never kept.
+    #[test]
+    fn a_seal_confirms_only_the_drive_it_was_made_for() {
+        let place = r"SCSI\DISK&VEN_NVME&PROD_EXAMPLE\5&0&0&000000";
+        let mut raw = row(&format!("eui.0011223344556677 {place}"), "NVMe");
+        raw["sizeBytes"] = json!(1000);
+        let (_, listed) = prepare_inventory(json!({"disks": [raw]}), 1);
+        let identity = listed.into_values().next().unwrap();
+        let seal = drive_routes::Seal { number: identity.disk_number as u32, listed: drive_routes::Listed { model: "Example".into(), serial: "MADEUP01".into(), firmware: "1".into(), bus: 17 }, bytes: 1000, instance: place.to_ascii_lowercase(), arrived: vec![1] };
+        let sealed = |before: &[drive_routes::Seal], after: &[drive_routes::Seal]| identity.clone().sealed(before, after).seal;
+        let one = std::slice::from_ref(&seal);
+        assert_eq!(sealed(one, one), Some(seal.clone()), "Windows writes the place in either case");
+        assert_eq!((sealed(&[], one), sealed(one, &[])), (None, None));
+        let other = |change: fn(&mut drive_routes::Seal)| { let mut other = seal.clone(); change(&mut other); other };
+        for wrong in [other(|s| s.number += 1), other(|s| s.bytes = 999), other(|s| s.instance = "5&0&0&000000".into()), other(|s| s.instance.clear())] {
+            let wrong = std::slice::from_ref(&wrong);
+            assert_eq!(sealed(wrong, wrong), None);
+        }
+        // A drive of the same kind put into the same place while the list was made, and the same one pulled out and put back.
+        for swapped in [other(|s| s.listed.serial = "MADEUP02".into()), other(|s| s.arrived = vec![2])] {
+            assert_eq!(sealed(&[swapped], one), None);
+        }
+        assert!(confirm_seal(&seal, Some(seal.clone())).is_ok());
+        for now in [None, Some(other(|s| s.listed.serial = "MADEUP02".into())), Some(other(|s| s.listed.firmware = "2".into())), Some(other(|s| s.bytes += 512)), Some(other(|s| s.instance.push('1'))), Some(other(|s| s.arrived = vec![2]))] {
+            assert!(confirm_seal(&seal, now).is_err());
+        }
+    }
+    /// Two adapters of one kind can share a serial number. The place Windows gave each of them tells them apart, in the list and before every read.
+    #[test]
+    fn a_disk_is_named_the_same_way_in_both_questions() {
+        let named = |query: &str| query.lines().find(|line| line.trim_start().starts_with("privateId = ")).map(|line| line.trim().to_string());
+        let list = named(LIVE_INVENTORY_QUERY).unwrap();
+        assert!(list.contains("$disk.UniqueId") && list.contains("$cimDisk.PNPDeviceID"));
+        assert_eq!(named(LIVE_IDENTITY_QUERY), Some(list));
+    }
     #[test]
     fn revalidation_rejects_duplicate_disk_numbers_and_private_ids() {
         let (sanitized, cache) = prepare_inventory(json!({ "disks": [row("only", "NVMe")] }), 5);
@@ -4858,6 +5079,59 @@ mod tests {
     }
 
     #[test]
+    fn only_known_security_requests_pass_the_last_check() {
+        let known = |cdb: &[u8], send: Option<&[u8]>, length: usize| { let (buf, data_off) = spti_request(cdb, send, length); known_security_request(&buf, data_off) };
+        let steps = ps_system_steps();
+        for step in &steps {
+            assert!(known(&step.cdb, step.send.as_deref(), step.length));
+        }
+        assert!(known(&security_in_cdb(0, 0, 512), None, 512) && known(&security_in_cdb(1, 1, 2048), None, 2048));
+        for (protocol, spsp, length) in [(0, 1, 512), (1, 1, 512), (1, 2, 2048), (2, 1, 2048), (0xFE, 0xC1, 512), (0xFE, 0xC2, 512)] {
+            assert!(!known(&security_in_cdb(protocol, spsp, length), None, usize::from(length)), "{protocol} {spsp} {length}");
+        }
+        // One changed byte anywhere in either command block, in the zeros or in the SCSI command is refused.
+        for step in [&steps[0], &steps[3], &steps[1]] {
+            let sent = step.send.as_ref().unwrap();
+            for at in 0..sent.len() {
+                let mut other = sent.clone();
+                other[at] ^= 1;
+                assert!(!known(&step.cdb, Some(&other), step.length), "byte {at}");
+            }
+            for at in 0..12 {
+                let mut other = step.cdb;
+                other[at] ^= 1;
+                assert!(!known(&other, Some(sent), step.length), "command byte {at}");
+            }
+        }
+        // The right number with another function word, its check value worked out anew: still refused.
+        let mut other = steps[0].send.clone().unwrap();
+        other[48..52].copy_from_slice(&0x80FFu32.to_le_bytes());
+        other[62..].fill(0);
+        let sum = other.iter().fold(0u16, |sum, byte| (0..8).fold(sum ^ u16::from(*byte) << 8, |sum, _| if sum & 0x8000 != 0 { sum << 1 ^ 0x1021 } else { sum << 1 }));
+        other[62..].copy_from_slice(&sum.to_be_bytes());
+        assert!(!known(&steps[0].cdb, Some(&other), 64));
+        let (mut buf, data_off) = spti_request(&steps[0].cdb, steps[0].send.as_deref(), 64);
+        buf[8] = 1;
+        assert!(!known_security_request(&buf, data_off), "the direction belongs to it");
+        assert!(!known_security_request(&buf[..40], data_off));
+    }
+
+    #[test]
+    fn an_empty_health_page_replaces_nothing() {
+        let (_, listed) = prepare_inventory(json!({ "disks": [row_with_number("one", "NVMe", 0)] }), 1);
+        for page in [vec![0u8; 512], vec![0xFF; 512], vec![0; 64], Vec::new()] {
+            assert_eq!(health_logs(&listed, |_| true, |_| Ok(page.clone())).len(), 0);
+            let told = ssid_service::dispatch_value(json!({"op": "nvme_logs", "smart": log_or_reason("health", Ok(page))}));
+            assert_ne!(told["smart"]["ok"], json!(true));
+        }
+        let good = page!("rtl9210-health");
+        assert_eq!(health_logs(&listed, |_| true, |_| Ok(good.clone())).len(), 1);
+        assert_eq!(ssid_service::dispatch_value(json!({"op": "nvme_logs", "smart": log_or_reason("health", Ok(good))}))["smart"]["ok"], json!(true));
+        assert_eq!(log_or_reason("errors", Ok(vec![0; 64])), json!(vec![0; 64]), "an empty error log is a good answer");
+        assert_eq!(log_or_reason("health", Err("No answer.".into())), json!({"error": "No answer."}));
+    }
+
+    #[test]
     fn ps_information_page_steps_match_the_recorded_requests() {
         let steps = ps_system_steps();
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -4894,7 +5168,7 @@ mod tests {
         live_inventory_internal().expect("inventory");
         let identity = {
             let cache = token_cache().lock().unwrap();
-            let mut hits = cache.values().filter(|identity| identity.private_id == unique_id);
+            let mut hits = cache.values().filter(|identity| identity.private_id == unique_id || identity.private_id.starts_with(&format!("{unique_id} ")));
             let identity = hits.next().expect("drive with this ID").clone();
             assert!(hits.next().is_none(), "more than one drive has this ID");
             identity
@@ -4956,6 +5230,64 @@ mod tests {
         assert_eq!(linux_nvme_error(""), "NVMe controller read failed.");
     }
 
+    /// Every listed disk gets a seal, and the seal confirms it. Windows is asked, no drive is.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "lists the drives of this computer"]
+    fn live_seals() {
+        let before = drive_routes::seals();
+        let (_, listed) = prepare_inventory(run_fixed_inventory_raw().expect("inventory"), 1);
+        let after = drive_routes::seals();
+        for identity in listed.into_values() {
+            let number = identity.disk_number as u32;
+            let identity = identity.sealed(&before, &after);
+            let began = std::time::Instant::now();
+            let confirmed = revalidate_identity(&identity);
+            println!("SEAL disk {number} {} sealed {} confirmed {} in {:?}", identity.model, identity.seal.is_some(), confirmed.is_ok(), began.elapsed());
+        }
+    }
+    /// The list as the app makes it, with what each USB adapter gave.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    #[ignore = "lists the drives of this computer"]
+    fn live_usb_rows() {
+        let list = live_inventory_internal().expect("inventory");
+        for row in list["disks"].as_array().unwrap().iter().filter(|row| row["bus"] == "USB") {
+            println!("USB {}", json!([row["model"], row["firmware"], row["driver"]["route"], row["driver"]["reason"], row["usbBridge"], row["health"], row["smart"]["temperatureC"], row["smart"]["percentageUsed"]]));
+        }
+    }
+    /// Prints the PCIe link of every drive, as the list shows it. The system's own list only, so no drive gets a command.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    #[ignore = "lists the drives of this computer"]
+    fn live_links() {
+        let (list, _) = prepare_inventory(run_fixed_inventory_raw().expect("inventory"), 1);
+        for row in list["disks"].as_array().unwrap() {
+            println!("LINK {}", json!([row["diskNumber"], row["model"], row["bus"], row["currentLinkSpeed"], row["currentLinkWidth"], row["maxLinkSpeed"], row["maxLinkWidth"]]));
+        }
+    }
+    /// Times one check of a real drive, chosen by its model, with the direct question and with the system's list in its place.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads a real drive"]
+    fn live_check_time() {
+        let model = std::env::var("SSID_LIVE_MODEL").expect("SSID_LIVE_MODEL");
+        let before = drive_routes::seals();
+        let (_, listed) = prepare_inventory(run_fixed_inventory_raw().expect("inventory"), 1);
+        let after = drive_routes::seals();
+        let mut hits = listed.into_iter().filter(|(_, identity)| identity.model.contains(&model));
+        let (token, identity) = hits.next().expect("drive of this model");
+        assert!(hits.next().is_none(), "more than one drive of this model");
+        let sealed = identity.clone().sealed(&before, &after);
+        assert!(sealed.seal.is_some(), "no seal");
+        for (how, identity) in [("direct", sealed), ("list", identity)] {
+            token_cache().lock().unwrap().insert(token.clone(), identity);
+            let began = std::time::Instant::now();
+            let result = check_controller(&token);
+            println!("CHECK {how} {} in {:?}", result.as_ref().map_or_else(|error| error.clone(), |_| "ok".into()), began.elapsed());
+        }
+        token_cache().lock().unwrap().clear();
+    }
     /// Reads one real drive, chosen by serial. Run with SSID_LIVE_SERIAL set and `--ignored`.
     #[cfg(any(windows, target_os = "linux"))]
     #[test]

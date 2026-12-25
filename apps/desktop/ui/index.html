@@ -334,7 +334,7 @@
       }
       const erasingNames = (disks) => disks.filter((disk) => healthOf(disk).erasing).map(driveName).join(disks.length > 2 ? "  " : ", ");
       const unreadNames = (disks) => disks.filter((disk) => healthOf(disk).unread).map(driveName).join(disks.length > 2 ? "  " : ", ");
-      const healthBadge = (disk) => { const health = healthOf(disk); return uiNode("span", "ui-state ui-badge " + (health.attention ? "bad" : health.healthy ? "ok" : "idle"), health.badge || health.word); };
+      const healthBadge = (disk) => { const health = healthOf(disk); return uiNode("span", "ui-state ui-badge " + (health.attention ? "bad" : health.tone === "ok" ? "ok" : "idle"), health.badge || health.word); };
       const windowsHealth = (disk) => !driveHealthy(disk) && /^(Healthy|No critical warnings)$/.test(disk.health || "") ? (disk.linuxDevice ? "Linux" : "Windows") + " says healthy" : unavailable(disk.health);
       function meter(share, className) {
         const bar = uiNode("span", "ui-meter" + (className ? " k-" + className : ""));
@@ -352,7 +352,19 @@
         return box;
       }
       const markOf = (tone) => tone === "warn" || tone === "bad" ? "mark-" + tone : "";
-      const healthMark = (disk) => "mark-" + (driveTrouble(disk) ? "bad" : driveHealthy(disk) ? "ok" : "off");
+      const healthMark = (disk) => "mark-" + healthOf(disk).tone;
+      /* The health in a list: one word, and under it who says so or when an old reading is from. */
+      function healthCell(disk) {
+        const health = healthOf(disk), cell = uiNode("span", "health-cell " + healthMark(disk)), words = uiNode("span", "health-words");
+        words.append(uiNode("span", "", health.short));
+        if (health.note) words.append(uiNode("small", "", health.note));
+        cell.append(words);
+        cell.title = health.badge || health.word;
+        return cell;
+      }
+      const oldNames = (disks) => disks.filter((disk) => healthOf(disk).old).map(driveName).join(disks.length > 2 ? "  " : ", ");
+      const saidNames = (disks) => disks.filter((disk) => healthOf(disk).bySystem).map(driveName).join(disks.length > 2 ? "  " : ", ");
+      const readSince = (disk) => "Read at " + new Date(disk.smartAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + ", not since";
       const wearTone = (used) => used >= 100 ? "bad" : used >= 80 ? "warn" : "on";
       const spareTone = (smart) => smart.availableSparePercent <= (smart.spareThresholdPercent ?? 10) ? "bad" : smart.availableSparePercent < 50 ? "warn" : "on";
       /* The drive's own limits where it was checked, otherwise 70 and 85 degrees. */
@@ -445,8 +457,6 @@
         if (bridge.maker === "ASMedia") return { message: "Name and health only through this USB adapter", detail: "SSID does not send the flash read through an ASMedia chip, because the adapter can stop answering. " + instead };
         return { message: "SSID cannot see the flash through this USB adapter", detail: "Name and health work. " + instead };
       }
-      /* SanDisk and WD controllers: neither SSID nor VLO's tools have a flash read for them. */
-      const noFlashRead = (disk) => /^15b7:/i.test(disk.pciController || "");
       /* What is known about a live drive: the inventory first, then the controller read. */
       function liveHardware(disk, response, result) {
         const base = { shape: driveShape(disk), shapeChoice: true, model: disk.model, controller: response.controller || "", driveFirmware: disk.firmware,
@@ -464,7 +474,7 @@
             nandManufacturer: first.maker || st.nandMaker, nandFamily: st.nandFamily, cellType: st.cellType, peLimit: st.cycleLimit, blocksPerCe: st.blocksPerCe, pagesPerBlock: st.pagesPerBlock,
             flashMTs: st.flashMTs, flashClockMhz: Number(st.flashMHz) || null,
             dramType: noDram ? "None" : st.dramType, dramNote: hostMemoryWord(disk, result), dramSizeMb: Number(st.dramSizeMB) || null, dramClockMhz: Number(st.dramMHz) || null,
-            message: "The controller did not report its flash layout" }, (c.experimental ? "Experimental: never tested with this controller, values can be wrong. " : "") + "Read from the controller" + (result.readAt ? " at " + result.readAt : ""));
+            message: "The controller did not report its flash layout" }, (c.experimental ? "Experimental: SSID has had too little testing on this controller, so its values can still be wrong. " : "") + "Read from the controller" + (result.readAt ? " at " + result.readAt : ""));
         }
         if (saved && typeof saved === "object") return hardwareView({ ...base, ...saved, flashMTs: saved.flashReadMtS }, "Matched capture, " + (saved.capturedAt || "date unknown"));
         const told = live && live.reason, reason = /^This account may not read/.test(told || "") ? "administrator-required" : told;
@@ -480,7 +490,7 @@
           return view;
         }
         const view = hardwareView({ ...base, unread: reason === "administrator-required", message: reason === "administrator-required" ? (LINUX ? "Linux" : "Windows") + " blocked the memory and flash read" : "This drive does not report flash details",
-          detail: reason === "administrator-required" ? "Health and encryption were read and are shown below. The flash map needs " + (LINUX ? "administrator access." : "SSID to run as administrator.") : reason || (noFlashRead(disk) ? "No read is known for its flash chips, memory or erase counts. SSID still shows its health and standard pages." : "SSID has no read for this controller yet. A VLO report can fill it in.") }, "");
+          detail: reason === "administrator-required" ? "Health and encryption were read and are shown below. The flash map needs " + (LINUX ? "administrator access." : "SSID to run as administrator.") : reason || (DriveWays.noFlashRead(disk) ? "No read is known for its flash chips, memory or erase counts. SSID still shows its health and standard pages." : "SSID has no read for this controller yet. A VLO report can fill it in.") }, "");
         if (reason === "administrator-required") {
           const restart = uiNode("button", "restart-admin", ADMIN_WORD);
           restart.type = "button";
@@ -510,8 +520,6 @@
         lane("Filter drivers", filters.name, [filters.note], filters.foreign ? "mark-warn" : "");
         return panel;
       }
-      /* Windows is asked about each drive letter, so a disk without one has no answer. */
-      const bitlockerText = (disk) => disk.driveLetters?.length ? unavailable(disk.bitlocker) : "No volume with a drive letter";
       const unknownPages = new Map();
       const pageAsText = (page) => page.reduce((text, byte, i) => text + (i % 16 ? " " : (i ? "\n" : "") + i.toString(16).toUpperCase().padStart(4, "0") + "  ") + byte.toString(16).toUpperCase().padStart(2, "0"), "") + "\n";
       async function savePage(disk, name) {
@@ -557,6 +565,13 @@
         const row = uiNode("section", "tiles health-row ui-readouts");
         row.dataset.export = "exclude";
         row.setAttribute("aria-label", "Drive health");
+        if (disk?.ata && smart?.ok !== true) {
+          const a = disk.ata, trouble = driveTrouble(disk), count = (n) => n == null ? "Not told" : wholeNumber(n);
+          row.append(tile("Health", healthWord(disk), null, trouble ? "Reported by the system" : healthOf(disk).bySystem ? (disk.linuxDevice ? "Linux" : "Windows") + " says so" : "The drive gives values only", trouble ? "bad" : ""), tile("Temperature", a.temperatureC == null ? "Not told" : a.temperatureC + " °C", a.temperatureC, a.temperatureC == null ? "" : "When the drives were listed", a.temperatureC == null ? "" : heatTone(disk, a)),
+            tile("Hours on", count(a.powerOnHours), null, a.powerOnHours == null ? "" : "About " + wholeNumber(Math.round(a.powerOnHours / 24)) + " days"), tile("Power cycles", count(a.powerCycles), null, ""),
+            tile("Remapped sectors", count(a.remapped), null, a.remapped ? "Worn or bad flash it replaced" : "", a.remapped ? "warn" : ""), tile("Size", driveSize(disk.sizeBytes), null, "Disk " + disk.diskNumber), tile("Connection", linkText(disk) || "Unknown", null, ""), tile("Firmware", String(unavailable(disk.firmware)), null, ""));
+          return row;
+        }
         if (!smart || smart.ok !== true) {
           row.append(tile("Health", healthWord(disk), null, driveTrouble(disk) ? "Reported by the system" : String(windowsHealth(disk)), driveTrouble(disk) ? "bad" : driveHealthy(disk) ? "on" : ""), tile("Size", driveSize(disk.sizeBytes), null, "Disk " + disk.diskNumber),
             tile("Connection", linkText(disk) || "Unknown", null, ""), tile("Firmware", String(unavailable(disk.firmware)), null, ""));
@@ -565,7 +580,7 @@
         const hours = Number(smart.powerOnHours), written = Number(smart.hostWrittenBytes), read = Number(smart.hostReadBytes), most = Math.max(written, read, 1);
         row.append(
           tile("Life used", smart.percentageUsed + "%", smart.percentageUsed, "Of the maker's rating", wearTone(smart.percentageUsed)),
-          tile("Temperature", smart.temperatureC == null ? "Unknown" : smart.temperatureC + " °C", smart.temperatureC, ({ hot: "Past its heat limit", cold: "Temperature warning" })[DriveHealth.heat(smart, limitsOf(disk || {}))] || (smart.temperatureC == null ? "Not in these files" : "No heat warning"), heatTone(disk || {}, smart)),
+          tile("Temperature", smart.temperatureC == null ? "Unknown" : smart.temperatureC + " °C", smart.temperatureC, ({ hot: "Past its heat limit", cold: "Temperature warning" })[DriveHealth.heat(smart, limitsOf(disk || {}))] || (smart.temperatureC == null ? "Not in these files" : disk?.smartOld ? readSince(disk) : "No heat warning"), disk?.smartOld ? "" : heatTone(disk || {}, smart)),
           tile("Spare flash", smart.availableSparePercent + "%", smart.availableSparePercent, smart.spareThresholdPercent == null ? "" : smart.spareThresholdPercent > 0 ? "Warns below " + smart.spareThresholdPercent + "%" : "No warning level", spareTone(smart), "flash"),
           tile("Hours on", wholeNumber(hours), null, "About " + wholeNumber(Math.round(hours / 24)) + " days"),
           tile("Written", terabytes(written), written / most * 100, hours ? (written / 1e9 / hours).toFixed(1) + " GB per hour on" : "", "", "write"),
@@ -602,8 +617,8 @@
       }
 
       function hottestTile() {
-        const hot = state.liveDisks.filter((disk) => smartOf(disk)?.temperatureC != null).sort((a, b) => b.smart.temperatureC - a.smart.temperatureC)[0];
-        const made = tile("Hottest", hot ? hot.smart.temperatureC + " °C" : "Not read", hot?.smart.temperatureC, hot ? driveName(hot) + " " + hot.model : "", hot ? heatTone(hot) : "");
+        const told = (disk) => smartOf(disk) || disk.ata, hot = state.liveDisks.filter((disk) => !disk.smartOld && told(disk)?.temperatureC != null).sort((a, b) => told(b).temperatureC - told(a).temperatureC)[0], degrees = hot && told(hot).temperatureC;
+        const made = tile("Hottest", hot ? degrees + " °C" : "Not read", degrees, hot ? driveName(hot) + " " + hot.model : "", hot ? heatTone(hot, told(hot)) : "");
         made.classList.add("hottest");
         return made;
       }
@@ -622,12 +637,12 @@
         all.disabled = !!state.checkingAll;
         all.classList.toggle("busy", !!state.checkingAll);
         all.dataset.tipTitle = "Check all drives";
-        all.dataset.tipText = "Reads the controller, memory, flash and health of every NVMe drive, one after the other, the one this computer runs from included. Nothing is written, but save your work first.";
+        all.dataset.tipText = "Reads the controller, memory, flash and health of every NVMe drive, one after the other, the one this computer runs from included. SSID has no function that writes or erases your data, but save your work first.";
         all.addEventListener("click", () => void checkAllDrives());
         if (checkable.length) top.append(all);
         const tiles = uiNode("div", "tiles home-tiles ui-readouts");
         tiles.append(
-          tile("Healthy", healthy + " of " + disks.length, disks.length ? healthy / disks.length * 100 : null, disks.some(driveTrouble) ? troubleText(disks) : healthy === disks.length ? "Every drive reports healthy" : [erasingNames(disks) && "Erasing: " + erasingNames(disks), unreadNames(disks) && "Not read: " + unreadNames(disks)].filter(Boolean).join(". "), disks.some(driveTrouble) ? "bad" : "on"),
+          tile("Healthy", healthy + " of " + disks.length, disks.length ? healthy / disks.length * 100 : null, disks.some(driveTrouble) ? troubleText(disks) : healthy === disks.length && !saidNames(disks) ? "Every drive reports healthy" : [erasingNames(disks) && "Erasing: " + erasingNames(disks), oldNames(disks) && "Old: " + oldNames(disks), saidNames(disks) && "Only " + (disks.some((disk) => disk.linuxDevice) ? "Linux" : "Windows") + " says so: " + saidNames(disks), unreadNames(disks) && "Not read: " + unreadNames(disks)].filter(Boolean).join(". "), disks.some(driveTrouble) ? "bad" : "on"),
           hottestTile(),
           tile("Most life used", worn ? worn.smart.percentageUsed + "%" : "Not read", worn?.smart.percentageUsed, worn ? driveName(worn) + " " + worn.model : "", worn ? wearTone(worn.smart.percentageUsed) : ""),
           tile("Written", read.length ? terabytes(written) : "Not read", written + readBytes ? written / (written + readBytes) * 100 : null, read.length ? terabytes(readBytes) + " read, " + read.length + " of " + disks.length + " drives" : "", "", "write"),
@@ -646,7 +661,8 @@
           type.className = "drive-type";
           type.append(DriveArt.icon(driveShape(disk).kind, 54, 18));
           const gen = Number(disk.currentLinkSpeed), best = Number(disk.maxLinkSpeed);
-          for (let step = 1; step <= 5; step++) link.append(uiNode("i", step <= gen ? "on" : step <= best ? "could" : ""));
+          // Without a PCIe link there is nothing for the five marks to show, and the word needs their room.
+          if (gen || best) for (let step = 1; step <= 5; step++) link.append(uiNode("i", step <= gen ? "on" : step <= best ? "could" : ""));
           link.append(uiNode("b", "", gen ? gen + ".0 x" + disk.currentLinkWidth : busWord(disk)));
           if (linkCanDoMore(disk)) link.dataset.tipText = "Running at PCIe " + gen + ".0. This drive can do PCIe " + best + ".0.";
           link.dataset.tipTitle = "PCIe link";
@@ -657,10 +673,14 @@
           model.append(uiNode("b", "", String(unavailable(disk.model))), uiNode("small", "", DriveWays.driver(disk).name));
           model.title = String(unavailable(disk.model)) + ". " + DriveWays.driver(disk).path;
           row.append(uiNode("strong", "", driveName(disk)), type, model, uiNode("span", "wide", String(unavailable(disk.firmware))), cell(driveSize(disk.sizeBytes)), link);
-          if (smart) row.append(life, smart.temperatureC == null ? cell("Unknown", "none") : cell(Settings.warm(smart.temperatureC + " °C"), "temp-now " + markOf(heatTone(disk))), cell(smart.availableSparePercent + "%", markOf(spareTone(smart))), cell(wholeNumber(smart.powerOnHours)),
+          if (smart) row.append(life, smart.temperatureC == null ? cell("Unknown", "none") : cell(Settings.warm(smart.temperatureC + " °C"), disk.smartOld ? "none" : "temp-now " + markOf(heatTone(disk))), cell(smart.availableSparePercent + "%", markOf(spareTone(smart))), cell(wholeNumber(smart.powerOnHours)),
             cell(terabytes(smart.hostWrittenBytes)), cell(terabytes(smart.hostReadBytes)), cell(wholeNumber(smart.powerCycles), "wide"), cell(wholeNumber(smart.mediaErrors), "wide" + (Number(smart.mediaErrors) ? " mark-bad" : "")));
+          else if (disk.ata) {
+            const a = disk.ata, none = (cls) => cell("Not told", "none" + (cls ? " " + cls : "")), count = (n, cls) => n == null ? none(cls) : cell(wholeNumber(n), cls);
+            row.append(uiNode("span", "none", "Not told"), a.temperatureC == null ? none() : cell(Settings.warm(a.temperatureC + " °C"), "temp-now " + markOf(heatTone(disk, a))), none(), count(a.powerOnHours), none(), none(), count(a.powerCycles, "wide"), none("wide"));
+          }
           else row.append(uiNode("span", "none no-log", "No health log was read"));
-          row.append(uiNode("span", healthMark(disk), healthWord(disk)));
+          row.append(healthCell(disk));
           row.addEventListener("click", () => selectLiveDisk(index));
           list.append(row);
         });
@@ -680,17 +700,17 @@
           }
           charts.append(panel);
         };
-        chart("Data moved", ["Written", "Read"], ["write", "read"], disks.map((disk) => { const v = smartOf(disk); return { name: driveName(disk), values: v ? [v.hostWrittenBytes, v.hostReadBytes] : [], text: v ? terabytes(v.hostWrittenBytes) + " / " + terabytes(v.hostReadBytes) : "" }; }));
+        chart("Data moved", ["Written", "Read"], ["write", "read"], disks.map((disk) => { const v = smartOf(disk); return { name: driveName(disk), values: v ? [v.hostWrittenBytes, v.hostReadBytes] : [], text: v ? terabytes(v.hostWrittenBytes) + " / " + terabytes(v.hostReadBytes) : "", missing: disk.ata ? "Not told" : "" }; }));
         chart("PCIe limit", ["Now", "Drive can do"], ["link", "link k-soft"], disks.map((disk) => {
           const now = (LANE_GBS[disk.currentLinkSpeed] || 0) * (Number(disk.currentLinkWidth) || 0), can = (LANE_GBS[disk.maxLinkSpeed] || 0) * (Number(disk.maxLinkWidth) || 0);
-          return { name: driveName(disk), values: [now, can], text: now ? now.toFixed(1) + " / " + (can || now).toFixed(1) + " GB/s" : "" };
+          return { name: driveName(disk), values: [now, can], text: now ? now.toFixed(1) + " / " + (can || now).toFixed(1) + " GB/s" : "", missing: /^s?ata$/i.test(disk.bus || "") ? "NVMe only" : "" };
         }));
         chart("Flash speed", ["MT/s", "Limit"], ["flash", "flash k-soft"], disks.map((disk) => {
           const facts = DriveDetail.flashFacts(disk, state.readings.get(disk.controllerToken)), limit = facts.spec?.limit;
           return { name: driveName(disk), values: facts.mts ? [facts.mts, limit] : [], text: facts.mts ? wholeNumber(facts.mts) + (limit ? " / " + wholeNumber(limit) : "") : "",
             missing: !disk.controllerToken ? "NVMe only" : state.checks.has(disk.controllerToken) ? "Checking" : state.readings.has(disk.controllerToken) ? "Not reported" : "Not checked" };
         }));
-        chart("Time powered on", ["Hours"], ["ctrl"], disks.map((disk) => { const v = smartOf(disk); return { name: driveName(disk), values: v ? [v.powerOnHours] : [], text: v ? wholeNumber(v.powerOnHours) + " h" : "" }; }));
+        chart("Time powered on", ["Hours"], ["ctrl"], disks.map((disk) => { const hours = (smartOf(disk) || disk.ata)?.powerOnHours; return { name: driveName(disk), values: hours == null ? [] : [hours], text: hours == null ? "" : wholeNumber(hours) + " h", missing: disk.ata ? "Not told" : "" }; }));
         home.append(charts);
         if (Settings.get("tempChart") && read.some((disk) => disk.smart.temperatureC != null)) home.append(DriveTemps.chart(tempDrives, { range: state.tempRange, onRange: (length) => { state.tempRange = length; }, degrees: () => Settings.get("degrees"), tip: DriveDetail.tipIcon("Temperatures") }));
       }
@@ -701,8 +721,8 @@
       /* Every new health log comes in here, so the table, the cards and the chart always show the same reading.
          Windows lists health with the drives; on Linux it comes from this log. */
       function takeLog(disk, smart, now = Date.now()) {
-        if (smart?.ok !== true) return;
-        disk.smart = smart;
+        if (smart?.ok !== true) { if (smartOf(disk)) disk.smartOld = true; return; }
+        Object.assign(disk, { smart, smartAt: now, smartOld: false });
         if (disk.linuxDevice) disk.health = smart.criticalWarning ? "Critical warning" : "No critical warnings";
         DriveTemps.add(tempKey(disk), now, smart.temperatureC);
       }
@@ -713,11 +733,12 @@
         if (askingTemps || state.liveLoading || state.checks.size || !(Settings.get("tempChart") || disks.some((disk) => healthOf(disk).erasing || DriveSanitize.of(tempKey(disk))?.state === "stuck")) || !disks.some((disk) => disk.controllerToken)) return;
         askingTemps = true;
         try {
-          const reply = await window.__TAURI__.core.invoke("ssid_health_now");
+          // Without an answer the chart shows a gap, and what was read before is marked as old.
+          const reply = await window.__TAURI__.core.invoke("ssid_health_now").catch(() => null), fresh = reply?.status === "ok" ? reply : {};
           if (reply?.status === "noAccess") await lookAtAccess();
-          if (state.liveDisks !== disks || reply?.status !== "ok") return;
-          const told = () => disks.map((disk) => healthOf(disk).badge + healthWord(disk)).join("|"), before = told(), now = Date.now();
-          for (const disk of disks) { takeLog(disk, reply.drives?.[disk.controllerToken], now); DriveSanitize.take(tempKey(disk), reply.sanitize?.[disk.controllerToken], now); }
+          if (state.liveDisks !== disks) return;
+          const told = () => disks.map((disk) => healthOf(disk).badge + healthOf(disk).word).join("|"), before = told(), now = Date.now();
+          for (const disk of disks.filter((disk) => disk.controllerToken)) { takeLog(disk, fresh.drives?.[disk.controllerToken], now); if (fresh.sanitize) DriveSanitize.take(tempKey(disk), fresh.sanitize[disk.controllerToken], now); }
           showTemps(before !== told());
         } catch (_) { /* The chart shows a gap. */ } finally { askingTemps = false; }
       }
@@ -731,7 +752,7 @@
           return;
         }
         state.liveDisks.forEach((disk, index) => {
-          if (smartOf(disk)?.temperatureC == null) return;
+          if (smartOf(disk)?.temperatureC == null || disk.smartOld) return;
           const card = document.querySelectorAll("#live-devices .drive-card")[index]?.querySelector(".temp"), cell = home?.querySelectorAll(".inventory-row:not(.labels)")[index]?.querySelector(".temp-now");
           if (card && (!driveTrouble(disk) || healthOf(disk).onlyHot)) { card.textContent = warm(disk); if (!driveTrouble(disk)) card.className = "temp " + markOf(heatTone(disk)); }
           if (cell) { cell.textContent = warm(disk); cell.className = "right temp-now " + markOf(heatTone(disk)); }
@@ -767,10 +788,11 @@
         if (runsAsAdministrator !== null) item(runsAsAdministrator ? "ok" : "warn", "Administrator", runsAsAdministrator ? "yes" : "no");
         item(disks.length ? "" : "off", "Drives", state.liveLoading ? "reading" : String(disks.length));
         if (disks.length) {
-          const bad = disks.filter(driveTrouble);
-          item(bad.length ? "bad" : disks.some(driveHealthy) ? "ok" : "off", bad.length ? "Needs attention:" : "Health", bad.length ? troubleText(bad) : disks.some(driveHealthy) ? "ok" : erasingNames(disks) ? "drive erasing" : "not read");
-          if (!bad.length && disks.some(driveHealthy) && erasingNames(disks)) item("", "Erasing", erasingNames(disks));
-          if (!bad.length && disks.some(driveHealthy) && unreadNames(disks)) item("off", "Not read", unreadNames(disks));
+          const bad = disks.filter(driveTrouble), sure = disks.some((disk) => healthOf(disk).tone === "ok");
+          item(bad.length ? "bad" : sure ? "ok" : "off", bad.length ? "Needs attention:" : "Health", bad.length ? troubleText(bad) : sure ? "ok" : erasingNames(disks) ? "drive erasing" : oldNames(disks) ? "old values" : saidNames(disks) ? "ok by " + (disks.some((disk) => disk.linuxDevice) ? "Linux" : "Windows") : "not read");
+          if (!bad.length && sure && erasingNames(disks)) item("", "Erasing", erasingNames(disks));
+          if (!bad.length && sure && oldNames(disks)) item("off", "Old values", oldNames(disks));
+          if (!bad.length && sure && unreadNames(disks)) item("off", "Not read", unreadNames(disks));
           item("", "Flash read", state.checks.size ? "running" : [...state.readings.values()].filter((result) => result.smiComponents?.reason !== "administrator-required").length + " of " + disks.filter((disk) => disk.controllerToken).length);
           const when = new Date(state.liveObservedAt);
           if (state.liveObservedAt && !Number.isNaN(when.getTime())) item("", "List read", when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
@@ -810,14 +832,14 @@
           button.type = "button";
           button.setAttribute("aria-pressed", String(chosen));
           const system = disk.system === true || disk.boot === true;
-          button.setAttribute("aria-label", [driveName(disk), String(unavailable(disk.model)), typeof disk.sizeBytes === "number" ? gb(disk.sizeBytes) : "", "Disk " + unavailable(disk.diskNumber), system ? "System disk" : "Data disk", healthOf(disk).badge || healthWord(disk), chosen ? "Selected" : "Not selected"].filter(Boolean).join(". "));
+          button.setAttribute("aria-label", [driveName(disk), String(unavailable(disk.model)), typeof disk.sizeBytes === "number" ? gb(disk.sizeBytes) : "", "Disk " + unavailable(disk.diskNumber), system ? "System disk" : "Data disk", healthOf(disk).badge || healthOf(disk).word, chosen ? "Selected" : "Not selected"].filter(Boolean).join(". "));
           button.dataset.tipTitle = driveName(disk) + " " + unavailable(disk.model);
-          button.dataset.tipText = [driveSize(disk.sizeBytes) + (linkText(disk) ? ", " + linkText(disk) : "") + (linkCanDoMore(disk) ? ", can do PCIe " + disk.maxLinkSpeed + ".0" : ""), (driveTrouble(disk) ? healthOf(disk).badge : "Health: " + healthWord(disk).toLowerCase()) + (smart ? ", " + smart.percentageUsed + "% of its life used" : ""),
+          button.dataset.tipText = [driveSize(disk.sizeBytes) + (linkText(disk) ? ", " + linkText(disk) : "") + (linkCanDoMore(disk) ? ", can do PCIe " + disk.maxLinkSpeed + ".0" : ""), (driveTrouble(disk) ? healthOf(disk).badge : "Health: " + healthOf(disk).word) + (smart ? ", " + smart.percentageUsed + "% of its life used" : ""),
             disk.controllerToken ? state.readings.has(disk.controllerToken) ? "Checked at " + state.readings.get(disk.controllerToken).readAt : "Open it and press Check SSD to see inside" : disk.usbBridge ? noController(disk).message : "SSID sees inside NVMe drives only"].join("\n");
           if (state.checks.has(disk.controllerToken)) button.classList.add("reading");
-          const known = smart && smart.temperatureC != null, wear = smart ? wearTone(smart.percentageUsed) : "on", trouble = driveTrouble(disk);
-          const temp = card(button, driveName(disk), DriveArt.icon(driveShape(disk).kind, 54, 18), trouble && !(known && healthOf(disk).onlyHot) ? healthWord(disk) : known ? Settings.warm(smart.temperatureC + " °C") : healthOf(disk).unread ? healthWord(disk) : "", String(unavailable(disk.model)), smart ? smart.percentageUsed : null, driveSize(disk.sizeBytes), linkText(disk), wear === "on" ? "ctrl" : wear);
-          temp.className = "temp " + (trouble ? "mark-bad" : known ? markOf(heatTone(disk)) : healthOf(disk).unread ? "mark-off" : "");
+          const warmth = smart || disk.ata, known = warmth?.temperatureC != null && !disk.smartOld, quiet = healthOf(disk).unread || healthOf(disk).old, wear = smart ? wearTone(smart.percentageUsed) : "on", trouble = driveTrouble(disk);
+          const temp = card(button, driveName(disk), DriveArt.icon(driveShape(disk).kind, 54, 18), trouble && !(known && healthOf(disk).onlyHot) ? healthWord(disk) : known ? Settings.warm(warmth.temperatureC + " °C") : quiet ? healthWord(disk) : "", String(unavailable(disk.model)), smart ? smart.percentageUsed : null, driveSize(disk.sizeBytes), linkText(disk), wear === "on" ? "ctrl" : wear);
+          temp.className = "temp " + (trouble ? "mark-bad" : known ? markOf(heatTone(disk, warmth)) : quiet ? "mark-off" : "");
           button.addEventListener("click", () => selectLiveDisk(index));
           box.append(button);
         });
@@ -849,7 +871,7 @@
       }
       function clearDetails(msg) {
         const box = $("live-details"), button = (words, name, className, run) => { const node = uiNode("button", className); node.type = "button"; node.append(glyph(name), words); node.addEventListener("click", run); return node; };
-        if (msg === "Reading your drives…") return void box.replaceChildren(pageState("Reading your drives", "Names, sizes and health come first. Nothing is written.", true));
+        if (msg === "Reading your drives…") return void box.replaceChildren(pageState("Reading your drives", "Names, sizes and health come first. SSID has no function that writes or erases your data.", true));
         if (msg !== "No disk selected.") return void box.replaceChildren(pageState(msg, "Nothing on the drive was changed."));
         box.replaceChildren(pageState(state.liveDisks.length ? "No drive selected" : "No drives to show", state.liveDisks.length ? "Choose a drive above, or open a saved report." : "The system did not list any drives that SSID can read. A drive in a USB case may need to be plugged in again.", false,
           ...(state.liveDisks.length ? [] : [button("Look again", "refresh-cw", "primary", () => void loadLiveInventory())]), button("Open a saved report", "folder-open", "", () => $("component-file").click())));
@@ -3349,11 +3371,10 @@
             ["Firmware", unavailable(response.firmware)],
             ["Controller", unavailable(response.controller)],
             ["PCI controller ID", response.pciController || (disk.behindController ? "Hidden behind " + disk.behindController : "Unavailable")],
-            ...(disk.driver ? [["Storage driver", DriveWays.driver(disk).detail || "Not known"], ["Path to the drive", DriveWays.driver(disk).path || "Not known"], ["Host memory", (({ name, note }) => name + ". " + note)(DriveWays.hostMemory(disk, state.readings.get(disk.controllerToken)))], ["Read through", (disk.driver.route || "Nothing yet") + (disk.driver.experimental ? ". Experimental: not yet proven on real hardware" : "") + (disk.driver.reason ? ". " + disk.driver.reason : "")]] : []),
+            ...(disk.driver ? [["Storage driver", DriveWays.driver(disk).detail || "Not known"], ["Path to the drive", DriveWays.driver(disk).path || "Not known"], ["Host memory", DriveWays.hostMemoryLine(disk, state.readings.get(disk.controllerToken))], ["Read through", (disk.driver.route || "Nothing yet") + (disk.driver.experimental ? ". Experimental: not yet proven on real hardware" : "") + (disk.driver.reason ? ". " + disk.driver.reason : "")]] : []),
             ...(disk.usbBridge ? [["USB adapter chip", disk.usbBridge.maker + (disk.usbBridge.firmware ? ", firmware " + disk.usbBridge.firmware : "")]] : []),
             ["Byte capacity", capacity],
-            isLinux ? ["Encrypted volumes", linuxVolumes(disk)] : ["BitLocker", bitlockerText(disk)],
-            ...(isLinux ? [] : [["BitLocker volumes", Array.isArray(disk.bitlockerVolumes) && disk.bitlockerVolumes.length ? disk.bitlockerVolumes.map(function (v) { if (v.reason === "administrator-required") return (v.mountPoint || "")+" Run as administrator to inspect"; return (v.mountPoint || "") + " " + (v.volumeStatus || "Unknown") + " / " + (v.protectionStatus || "Unknown") + " / " + (v.lockStatus || "Unknown") + " / " + (v.encryptionPercentage === null || v.encryptionPercentage === undefined ? "Unknown" : v.encryptionPercentage + "%") + " / " + (v.encryptionMethod || "Unknown") + (v.reason ? " (" + v.reason + ")" : ""); }).join("; ") : "Unknown"]]),
+            isLinux ? ["Encrypted volumes", linuxVolumes(disk)] : ["BitLocker", DriveWays.bitlocker(disk)],
             ["Hardware media encryption", disk.hardwareEncryption ? (Array.isArray(disk.hardwareEncryption.classes) && disk.hardwareEncryption.classes.length ? disk.hardwareEncryption.classes.join(", ") + " — locking supported: " + String(disk.hardwareEncryption.lockingSupported) + ", enabled: " + String(disk.hardwareEncryption.lockingEnabled) + ", locked: " + String(disk.hardwareEncryption.locked) + ", mediaEncryption: " + String(disk.hardwareEncryption.mediaEncryption) : "Unknown" + (disk.hardwareEncryption.reason ? " (" + disk.hardwareEncryption.reason + ")" : "")) : "Unknown"],
             ["Disk number", unavailable(disk.diskNumber)],
             ["Bus", unavailable(disk.bus)],
@@ -3373,6 +3394,7 @@
           protectedDetails.append(protection);
           side.append(protectedDetails);
           lanes.append(overview);
+          if (disk.ata) lanes.append(DriveDetail.sata(disk.ata));
 
           const hasNand = Array.isArray(response.nand) && response.nand.length > 0;
           const hasDram = Array.isArray(response.dram) && response.dram.length > 0;
@@ -3384,7 +3406,7 @@
             button.id = "read-controller";
             button.textContent = "Check SSD";
             button.dataset.tipTitle = "Check SSD";
-            button.dataset.tipText = "Reads the controller, memory, flash and health. Nothing is written to the drive.";
+            button.dataset.tipText = "Reads the controller, memory, flash and health. SSID has no function that writes or erases your data.";
             actions.append(button);
             const readout = document.createElement("div");
             readout.id = "controller-readout";
@@ -3403,6 +3425,7 @@
               const extra = DriveDetail.build(disk, result, kv);
               charts.replaceChildren(...extra.charts);
               readout.append(...extra.sections);
+              DriveWays.tellHostMemory(overviewGroup.querySelectorAll(".kv > div"), disk, result);
               showAreas(tabs, box);
               // The check brings the drive's own limits and a newer log, so every place that names its health is told.
               tellHealth();
@@ -3418,7 +3441,7 @@
             const outcome = uiNode("span", "check-result");
             outcome.setAttribute("role", "status");
             button.before(outcome);
-            if ((disk.boot || disk.system) && !state.readings.has(token)) outcome.textContent = "This computer runs from this drive. Check SSD only reads it, but save your work first.";
+            if ((disk.boot || disk.system) && !state.readings.has(token)) outcome.textContent = "This computer runs from this drive. SSID has no function that writes or erases your data, but save your work first.";
             const checked = (result) => {
               outcome.textContent = "Checked at " + result.readAt;
               button.textContent = "Check again";
@@ -5791,9 +5814,13 @@
         dialog.close();
         root.classList.toggle("whole-page", whole);
         try {
-          await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+          const drawn = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+          await drawn();
+          // Closing the window gives the focus back to its button, and that shows the button's explanation.
+          DriveDetail.hideTip();
+          await drawn();
           const height = whole ? Math.ceil(document.body.getBoundingClientRect().height) : innerHeight;
-          shot.data = await window.__TAURI__.core.invoke("ssid_screenshot", { width: innerWidth, height });
+          shot.data = await window.__TAURI__.core.invoke("ssid_screenshot", { width: innerWidth, height, whole });
           shot.whole = whole;
           $("shot-image").src = "data:image/png;base64," + shot.data;
           $("shot-status").textContent = "";
@@ -5812,19 +5839,24 @@
         $("shot-save").focus();
       }
       const shotBlob = () => new Blob([Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0))], { type: "image/png" });
-      $("shot-open").hidden = /Linux/i.test(navigator.userAgent);
       $("shot-open").addEventListener("click", () => void takeShot(Settings.get("shot") === "page"));
       $("shot-window").addEventListener("click", () => void takeShot(false));
       $("shot-page").addEventListener("click", () => void takeShot(true));
       $("shot-close").addEventListener("click", () => $("shot").close());
       $("shot-copy").addEventListener("click", async () => {
         try { await navigator.clipboard.write([new ClipboardItem({ "image/png": shotBlob() })]); $("shot-status").textContent = "Copied. Paste it anywhere."; }
-        catch (_) { $("shot-status").textContent = "Windows did not allow the copy. Save the PNG instead."; }
+        catch (_) { $("shot-status").textContent = (LINUX ? "Linux" : "Windows") + " did not allow the copy. Save the PNG instead."; }
       });
-      $("shot-save").addEventListener("click", () => {
-        const now = new Date(), two = (n) => String(n).padStart(2, "0"), link = uiNode("a"), url = URL.createObjectURL(shotBlob());
+      $("shot-save").addEventListener("click", async () => {
+        const now = new Date(), two = (n) => String(n).padStart(2, "0"), name = "SSID " + now.getFullYear() + "-" + two(now.getMonth() + 1) + "-" + two(now.getDate()) + " " + two(now.getHours()) + two(now.getMinutes()) + two(now.getSeconds()) + ".png";
+        if (LINUX) {
+          try { $("shot-status").textContent = "Saved as " + await window.__TAURI__.core.invoke("ssid_save_picture", { name: name.replaceAll(" ", "-"), data: shot.data }); }
+          catch (error) { $("shot-status").textContent = String(error); }
+          return;
+        }
+        const link = uiNode("a"), url = URL.createObjectURL(shotBlob());
         link.href = url;
-        link.download = "SSID " + now.getFullYear() + "-" + two(now.getMonth() + 1) + "-" + two(now.getDate()) + " " + two(now.getHours()) + two(now.getMinutes()) + two(now.getSeconds()) + ".png";
+        link.download = name;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         $("shot-status").textContent = "Saved in your Downloads folder.";

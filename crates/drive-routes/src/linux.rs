@@ -89,6 +89,11 @@ fn failure() -> Failure {
     }
 }
 
+/// How much of a transfer of `asked` bytes took place, from SG_IO's residual. A residual that cannot be is not used.
+fn transferred(asked: usize, residual: c_int) -> usize {
+    usize::try_from(residual).ok().and_then(|left| asked.checked_sub(left)).unwrap_or(asked)
+}
+
 fn scsi(driver: &Driver, file: &File, commands: &[frames::Scsi]) -> Result<Vec<Vec<u8>>, Failure> {
     if bridge::is_silent(driver) {
         return Err(Failure::Silent);
@@ -135,6 +140,12 @@ fn scsi(driver: &Driver, file: &File, commands: &[frames::Scsi]) -> Result<Vec<V
             let refused = if header.status == 2 && frames::unknown_command(&sense) { Failure::UnknownCommand } else { Failure::Refused };
             return Err(bridge::after_failure(driver, start.elapsed(), header.host == HOST_TIMED_OUT, refused));
         }
+        let came = transferred(buffer.len(), header.residual);
+        // Data the adapter did not take is a command that did not happen.
+        if command.out.is_some() && came < buffer.len() {
+            return Err(Failure::Refused);
+        }
+        buffer.truncate(came);
         answers.push(buffer);
     }
     Ok(answers)
@@ -255,9 +266,7 @@ impl Transport for Send<'_> {
             _ => return Err(Failure::Refused),
         };
         let commands = frames::scsi_commands(wrapping, command).ok_or(Failure::Refused)?;
-        let mut data = scsi(&self.0.driver, &self.0.block()?, &commands)?.pop().ok_or(Failure::Refused)?;
-        data.truncate(command.length());
-        Ok(Reply { data, dw0: 0 })
+        bridge::whole(scsi(&self.0.driver, &self.0.block()?, &commands)?.pop().ok_or(Failure::Refused)?, command.length())
     }
 }
 
@@ -428,6 +437,15 @@ impl Drive {
             Err(Failure::Silent) => Err(Refusal::AdapterSilent),
             _ => Err(Refusal::DriverRefuses { driver }),
         }
+    }
+}
+
+#[cfg(test)]
+mod short_transfers {
+    #[test]
+    fn what_did_not_come_is_not_counted() {
+        let came = |residual| super::transferred(512, residual);
+        assert_eq!((came(0), came(512), came(12), came(513), came(-1)), (512, 0, 500, 512, 512));
     }
 }
 

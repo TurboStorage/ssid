@@ -117,3 +117,27 @@ test("the count names one kind of problem and adds up several", () => {
   assert.equal(Health.count([fine, failing]).short, "1 of 2 needs attention");
   assert.equal(Health.count([fine, hot, failing]).short, "2 of 3 need attention");
 });
+
+test("a SATA drive's values are no verdict, and the system's word counts with them", () => {
+  const ata = { temperatureC: 36, attributes: [] };
+  assert.deepEqual([Health.of({ health: "Healthy", ata }).word, Health.of({ health: "Healthy" }).word], ["Healthy, says Windows", "Not read"]);
+  const said = Health.of({ health: "Healthy", ata });
+  assert.deepEqual([said.short, said.note, said.bySystem, said.healthy, said.tone], ["Healthy", "says Windows", true, true, "off"]);
+  assert.deepEqual([Health.of(drive()).bySystem, Health.of(drive()).note], [false, ""]);
+  assert.equal(Health.count([Health.of(drive()), said]).text, "2 of 2 healthy, 1 by Windows");
+  assert.equal(Health.count([Health.of(drive()), said]).short, "2 of 2 healthy");
+  const silent = Health.of({ health: "Not checked", ata });
+  assert.deepEqual([silent.word, silent.unread, silent.healthy, silent.attention], ["No verdict", false, false, false]);
+  assert.equal(Health.count([Health.of(drive()), silent]).text, "1 of 2 healthy, 1 without a verdict");
+  assert.equal(Health.of({ health: "Predictive failure", ata }).attention, true);
+});
+
+test("values from before a failed read are old, with their time, and never healthy", () => {
+  const at = Date.UTC(2026, 0, 2, 3, 4), time = new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }), aged = (changes) => ({ ...drive(changes), smartAt: at, smartOld: true });
+  const old = Health.of(aged());
+  assert.deepEqual([old.word, old.short, old.note, old.old, old.healthy, old.unread, old.tone], ["Old values, read at " + time, "Old", "from " + time, true, false, false, "off"]);
+  assert.equal(Health.count([Health.of(drive()), old]).text, "1 of 2 healthy, 1 old");
+  const bad = Health.of(aged({ mediaErrors: "2" }));
+  assert.deepEqual([bad.attention, bad.old, bad.badge], [true, false, "Needs attention: data errors, old values from " + time]);
+  assert.equal(Health.of({ ...drive(), smartAt: at, smartOld: false }).word, "Healthy");
+});

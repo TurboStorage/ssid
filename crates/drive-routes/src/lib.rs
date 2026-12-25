@@ -1,4 +1,4 @@
-//! Read-only drive queries that work whichever storage driver serves the drive.
+//! Drive queries that work whichever storage driver serves the drive.
 //!
 //! Each route is tried in order and the first one that gives a real page for that exact drive is kept and remembered, so
 //! a refresh goes straight to it. Every answer is checked: a driver that reports success can still return another page.
@@ -21,7 +21,28 @@ pub use frames::{AtaRead, Command, Reply};
 pub use linux::Drive;
 pub use pages::{Listed, Tie};
 #[cfg(windows)]
-pub use windows::{temperatures, Drive, Link, Temperatures};
+pub use windows::{seal, seals, temperatures, Drive, Link, Temperatures};
+
+/// What tells that a disk number still means the same drive: what the system says about the drive, its size, the place
+/// the system gave it, and when it arrived there. The drive itself is asked nothing for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seal {
+    pub number: u32,
+    pub listed: Listed,
+    pub bytes: u64,
+    /// The disk's instance ID in the device tree. Two drives never share one at the same time.
+    pub instance: String,
+    /// When the disk last arrived. A drive that was pulled out and one put in its place have another time.
+    pub arrived: Vec<u8>,
+}
+
+impl Seal {
+    /// The seal belongs to a listed disk: the same size, and the same place at the end of the ID the list made for it.
+    pub fn belongs_to(&self, bytes: i64, private_id: &str) -> bool {
+        let (id, place) = (private_id.to_ascii_uppercase(), self.instance.to_ascii_uppercase());
+        u64::try_from(bytes) == Ok(self.bytes) && !place.is_empty() && id.strip_suffix(&place).is_some_and(|rest| rest.ends_with(' '))
+    }
+}
 
 /// A way to reach the drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +82,7 @@ impl Route {
     }
     /// Read successfully on a real drive with this code. The others are built from their published structures only.
     pub fn proven(self) -> bool {
-        matches!(self, Route::AdapterQuery | Route::DeviceQuery | Route::IntelRst)
+        matches!(self, Route::AdapterQuery | Route::DeviceQuery | Route::IntelRst | Route::LinuxNvme)
     }
     /// `proven`, or a USB bridge of the very kind it was read through.
     pub fn proven_through(self, driver: &Driver) -> bool {

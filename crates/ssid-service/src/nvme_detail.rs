@@ -102,6 +102,15 @@ fn namespace(page: &[u8]) -> Value {
     })
 }
 
+/// The identifier that a card with an SD Express Speed Class lists (SD Physical Layer Specification 9.10, 8.4.10.1),
+/// in the byte order of RFC 9562. A card without it can still be an SD Express card.
+const SD_EXPRESS_SPEED_CLASS: [u8; 16] = [0x72, 0x4E, 0x2D, 0xB4, 0x85, 0x69, 0x40, 0x6B, 0x8E, 0xCC, 0xB3, 0xF2, 0x7F, 0x89, 0x16, 0x9E];
+
+/// The UUID List: 32 bytes for each entry behind a first empty one, the identifier in the second half, up to an entry of zeros.
+fn sd_express_speed_class(page: &[u8]) -> bool {
+    page.chunks_exact(32).skip(1).map(|entry| &entry[16..]).take_while(|uuid| uuid.iter().any(|byte| *byte != 0)).any(|uuid| uuid == SD_EXPRESS_SPEED_CLASS)
+}
+
 fn health(log: &[u8]) -> Value {
     let sensors: Vec<Value> = (0..8).filter(|index| u16_at(log, 200 + index * 2) != 0).map(|index| json!({"sensor": index + 1, "celsius": celsius(u16_at(log, 200 + index * 2))})).collect();
     json!({
@@ -206,6 +215,10 @@ pub(crate) fn decode(request: &Value) -> Value {
             let hidden: &[std::ops::Range<usize>] = if key == "namespace" { &[104..128] } else { &[] };
             pages.push(json!({"title": title, "id": id, "hex": raw_page(&page, hidden, serial)}));
         }
+    }
+    if let Some(page) = parse_byte_array(request, "uuids").filter(|page| page.len() == 4096) {
+        out.insert("sdExpressSpeedClass".into(), json!(sd_express_speed_class(&page)));
+        pages.push(json!({"title": "UUID List", "id": "Identify, CNS 17h", "hex": raw_page(&page, &[], serial)}));
     }
     for (key, title, id) in [("errors", "Error log", "Log page 01h"), ("firmware", "Firmware slots", "Log page 03h"), ("effects", "Commands supported", "Log page 05h"), ("selfTest", "Self-test results", "Log page 06h"), ("supportedLogs", "Log pages supported", "Log page 00h")] {
         if let Some(page) = parse_byte_array(request, key).filter(|page| !page.is_empty() && page.len() <= 4096) {
@@ -338,10 +351,32 @@ mod tests {
         assert!(r.get("hostMemory").is_none(), "a refused question is no answer");
     }
     #[test]
+    fn an_sd_express_speed_class_card_is_told_by_its_identifier() {
+        let list = |uuids: &[[u8; 16]]| {
+            let mut page = vec![0u8; 4096];
+            for (index, uuid) in uuids.iter().enumerate() {
+                page[48 + index * 32..64 + index * 32].copy_from_slice(uuid);
+            }
+            page
+        };
+        let card = |page: Vec<u8>| decode(&json!({"identify": identify(), "uuids": page}))["sdExpressSpeedClass"].clone();
+        let (other, empty) = ([0x11; 16], [0; 16]);
+        assert_eq!(card(list(&[SD_EXPRESS_SPEED_CLASS])), json!(true));
+        assert_eq!(card(list(&[other, SD_EXPRESS_SPEED_CLASS])), json!(true), "the list may be in any order");
+        assert_eq!(card(list(&[other])), json!(false));
+        assert_eq!(card(list(&[other, empty, SD_EXPRESS_SPEED_CLASS])), json!(false), "zeros end the list");
+        let mut swapped = SD_EXPRESS_SPEED_CLASS;
+        swapped[..4].reverse();
+        assert_eq!(card(list(&[swapped])), json!(false), "only the standard's byte order counts");
+        assert_eq!((card(list(&[])), card(vec![0; 512])), (json!(false), Value::Null));
+        let text: String = SD_EXPRESS_SPEED_CLASS.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(text, "724e2db48569406b8eccb3f27f89169e");
+    }
+    #[test]
     fn host_memory_is_what_the_drive_says() {
-        // The answer of a Sabrent SB-XTMN-4TB over Thunderbolt under Windows: 16,384 pages in one piece.
+        // 16,384 pages of 4 KiB in one piece.
         let mut data = vec![0u8; 4096];
-        data[..16].copy_from_slice(&[0x00, 0x40, 0, 0, 0x00, 0x70, 0xF0, 0xFE, 0, 0, 0, 0, 1, 0, 0, 0]);
+        data[..16].copy_from_slice(&[0x00, 0x40, 0, 0, 0x00, 0x00, 0x00, 0x10, 0, 0, 0, 0, 1, 0, 0, 0]);
         let ask = |feature: Value, system: Value| decode(&json!({"identify": identify(), "features": [feature], "systemHostMemory": system}));
         let on = ask(json!({"id": 13, "value": 1, "data": data}), json!(true));
         assert_eq!(on["hostMemory"], json!({"on": true, "gotKiB": 65536, "pieces": 1, "source": "drive"}));

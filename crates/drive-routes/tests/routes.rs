@@ -192,7 +192,25 @@ fn usb_bridge_commands_match_the_known_ones() {
     assert_eq!((request.len(), request[0], request[6], request[8], request[24], request[32], request[36]), (88 + 4096, 56, 16, 1, 88, 56, 0xE4));
     let mut refused = request;
     refused[2] = 2;
-    assert_eq!(frames::scsi_reply(&refused, 4096), Err(BadReply::Driver(2)));
+    assert_eq!(frames::scsi_reply(&refused, refused.len(), &identify(Wrapping::Realtek)[0]), Err(BadReply::Driver(2)));
+}
+
+#[test]
+fn a_transfer_that_came_short_gives_only_what_came() {
+    let identify = &frames::scsi_commands(Wrapping::Realtek, Command::IdentifyController).unwrap()[0];
+    let answered = frames::scsi_request(identify).unwrap();
+    let came = |buffer: &[u8], returned: usize| frames::scsi_reply(buffer, returned, identify).map(|data| data.len());
+    assert_eq!(came(&answered, answered.len()), Ok(4096));
+    // Nothing was written back: the buffer still holds the request, with the length that was asked for.
+    assert_eq!((came(&answered, 88), came(&answered, 88 + 512), came(&answered, 20)), (Ok(0), Ok(512), Err(BadReply::Malformed)));
+    let mut short = answered.clone();
+    short[12..16].copy_from_slice(&100u32.to_le_bytes());
+    assert_eq!(came(&short, short.len()), Ok(100));
+    let step = frames::Scsi { cdb: vec![0xE5; 16], out: Some(vec![0; 64]), length: 0 };
+    let mut taken = frames::scsi_request(&step).unwrap();
+    assert_eq!(frames::scsi_reply(&taken, 88, &step), Ok(Vec::new()));
+    taken[12..16].copy_from_slice(&32u32.to_le_bytes());
+    assert_eq!(frames::scsi_reply(&taken, 88, &step), Err(BadReply::Malformed), "data the adapter did not take");
 }
 
 #[test]
@@ -245,9 +263,13 @@ fn a_complete_command_goes_out_in_three_steps() {
 fn only_named_reads_become_complete_commands() {
     let entry = |full| bridge::steps(Chip::Realtek, full).map(|steps| steps[0].out.clone().unwrap());
     let request = entry(Full::PhisonRequest).unwrap();
-    assert_eq!((request[0], &request[52..56], &request[60..64]), (0xD0, &[0x6F, 0xFE, 0xEF, 0xFA][..], &[0, 0, 0x91, 0xD2][..]));
+    let block = |bytes: &[(usize, u8)]| { let mut block = vec![0u8; 64]; for (at, value) in bytes { block[*at] = *value; } block };
+    assert_eq!(request, block(&[(0, 0xD0), (52, 0x6F), (53, 0xFE), (54, 0xEF), (55, 0xFA), (62, 0x91), (63, 0xD2)]), "every other byte is zero");
+    let jmicron = bridge::steps(Chip::Jmicron, Full::PhisonRequest).unwrap()[0].out.clone().unwrap();
+    assert_eq!((&jmicron[8..72], jmicron[72..].iter().all(|byte| *byte == 0)), (&request[..], true));
+    assert!([Chip::Realtek, Chip::Jmicron].iter().all(|chip| bridge::steps(*chip, Full::PhisonRequest).unwrap()[1].out.is_none()), "no data goes with it");
     let page = entry(Full::PhisonPage).unwrap();
-    assert_eq!((page[0], page[41], page[48], &page[60..64]), (0xD2, 0x04, 0x80, &[0, 0, 0x72, 0x09][..]));
+    assert_eq!(page, block(&[(0, 0xD2), (41, 0x04), (48, 0x80), (62, 0x72), (63, 0x09)]));
     let tcg = entry(Full::SecurityReceive { protocol: 1, spsp: 1, length: 2048 }).unwrap();
     assert_eq!((tcg[0], &tcg[40..48]), (0x82, &[0, 1, 0, 1, 0, 8, 0, 0][..]));
     let smi = entry(Full::SiliconMotionPage { page: 0x40, length: 2048 }).unwrap();

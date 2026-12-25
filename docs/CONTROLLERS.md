@@ -2,7 +2,7 @@
 
 Every NVMe drive shows its standard data: identity, health, temperatures, error log, firmware slots, features, power states, encryption support, Sanitize state and host memory.
 
-What more it shows depends on the controller. "SSID" means it reads this by itself. "Report" means you run a Windows tool by VLO and open the file it saves in SSID. "Experimental" means SSID was never tested with that controller: it shows only values that pass its checks, and they can still be wrong.
+What more it shows depends on the controller. "SSID" means it reads this by itself. "Report" means you run a Windows tool by VLO and open the file it saves in SSID. "Experimental" means SSID has had too little testing on that controller, so its values can still be wrong. It shows only values that pass its checks.
 
 | Controller | Read by SSID | From a VLO report | Tested |
 |---|---|---|---|
@@ -14,11 +14,13 @@ What more it shows depends on the controller. "SSID" means it reads this by itse
 | Realtek RL6447 | | Flash | Four saved reports |
 | InnoGrit | | Flash | Three saved reports |
 | JMicron | | Flash | VLO's sample reports only |
-| Phison SATA, TenaFe, Marvell | | Flash, where the report has a known layout | Not tested |
+| Phison SATA, TenaFe, Marvell 88NV1120 and 88NV1160 | | Flash, where the report has a known layout | Not tested |
+| Marvell 88SS1092 | Standard data only. Its flash cannot be read yet | No tool | Plextor M9P Plus, on Windows |
+| SanDisk and WD | Standard data only. Their flash cannot be read yet | No tool | |
 
 It does not matter who sells the drive. SSID goes by the controller's PCI ID, and knows the Seagate, Kingston, Longsys, Shichuangyi, Intel and Enmotus drives whose Phison or Silicon Motion controller is publicly listed. If a drive shares a page SSID does not know, SSID says so and lets you save the page.
 
-On Linux, version 0.1.0 has read a Phison E18 and a Phison E27T drive with its own code. The Intel 760p was read on Linux through nvme-cli only.
+On Linux, SSID has read a Phison E18 and a Phison E27T drive with its own code. The Intel 760p was read on Linux through nvme-cli only.
 
 ## VLO's tools
 

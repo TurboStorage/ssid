@@ -59,6 +59,7 @@ fn words(command: &str, options: &[String]) -> Result<Admin, Refusal> {
     match command {
         "id-ctrl" => (admin.opcode, admin.cdw10, admin.length) = (0x06, 1, 4096),
         "id-ns" => (admin.opcode, admin.nsid, admin.length) = (0x06, need("namespace-id")?, 4096),
+        "id-uuid" => (admin.opcode, admin.cdw10, admin.length) = (0x06, 0x17, 4096),
         "get-log" => {
             let (id, length) = (need("log-id")?, need("log-len")?);
             // One command from the start of the page. A longer read would need an offset, which SSID does not send.
@@ -155,6 +156,7 @@ mod tests {
         let some = Admin { timeout_ms: 10_000, ..Default::default() };
         assert_eq!(of("id-ctrl", ""), Admin { opcode: 6, cdw10: 1, length: 4096, ..some });
         assert_eq!(of("id-ns", "--namespace-id=2"), Admin { opcode: 6, nsid: 2, length: 4096, ..some });
+        assert_eq!(of("id-uuid", ""), Admin { opcode: 6, cdw10: 0x17, length: 4096, ..some });
         assert_eq!(of("get-log", "--log-id=2 --log-len=512 --rae"), Admin { opcode: 2, nsid: u32::MAX, cdw10: 0x007F_8002, length: 512, ..some });
         assert_eq!(of("get-log", "--log-id=198 --log-len=1024 --rae").cdw10, 0x00FF_80C6);
         assert_eq!(of("get-feature", "--feature-id=13 --data-len=4096"), Admin { opcode: 10, cdw10: 13, length: 4096, ..some });
@@ -167,7 +169,9 @@ mod tests {
         for (command, text) in [
             ("format", ""), ("set-feature", "--feature-id=13"), ("sanitize", ""), ("id-ns", ""), ("get-log", "--log-id=2 --log-len=512"), ("get-log", "--log-id=2 --log-len=8192 --rae"),
             ("get-log", "--log-id=258 --log-len=512 --rae"), ("get-feature", "--feature-id=2061"), ("security-recv", "--secp=1 --spsp=1 --size=2048 --al=512"),
-            ("admin-passthru", "--opcode=0x80 --data-len=0"), ("admin-passthru", "--opcode=0xd0 --data-len=512"), ("admin-passthru", "--opcode=0xd0 --cdw13=0xfaeffe70 --data-len=512"), ("admin-passthru", "--opcode=0xc2 --cdw10=1024 --cdw12=66 --data-len=4096"), ("admin-passthru", "--opcode=0xc1 --data-len=512"), ("admin-passthru", "--opcode=0xd2 --data-len=much"), ("admin-passthru", "--opcode=0xd2 --data-len=1048576"),
+            ("admin-passthru", "--opcode=0x80 --data-len=0"), ("admin-passthru", "--opcode=0xd0 --data-len=512"), ("admin-passthru", "--opcode=0xd0 --cdw13=0xfaeffe70 --data-len=512"), ("admin-passthru", "--opcode=0xd0 --cdw12=0x80ff --cdw13=0xfaeffe6f --data-len=512"),
+            ("admin-passthru", "--opcode=0xd0 --cdw12=1 --cdw13=0xfaeffe6f --cdw15=0xd2910000 --data-len=512"), ("admin-passthru", "--opcode=0xd0 --cdw13=0xfaeffe6f --cdw14=0x200 --data-len=512"),
+            ("admin-passthru", "--opcode=0xd0 --cdw13=0xfaeffe6f --data-len=4096"), ("admin-passthru", "--opcode=0xd0 --cdw13=0xfaeffe6f --namespace-id=1 --data-len=512"), ("admin-passthru", "--opcode=0xc2 --cdw10=1024 --cdw12=66 --data-len=4096"), ("admin-passthru", "--opcode=0xc1 --data-len=512"), ("admin-passthru", "--opcode=0xd2 --data-len=much"), ("admin-passthru", "--opcode=0xd2 --data-len=1048576"),
         ] {
             assert_eq!(words(command, &options(text)), Err(Refusal::NotARead), "{command} {text}");
         }

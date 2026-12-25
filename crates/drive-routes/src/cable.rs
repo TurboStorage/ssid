@@ -125,7 +125,7 @@ pub fn thunderbolt_from_files(devices: &Path) -> Cable {
 mod tests {
     use super::*;
 
-    /// What Windows' hub said about a Sabrent XTRM in a 10 Gb/s port.
+    /// A hub's record of a 10 Gb/s adapter with one lane each way.
     const RTL9210: [u8; 24] = [4, 0, 0, 0, 24, 0, 0, 0, 0x35, 0x40, 0x0A, 0, 0, 0, 0, 0, 0xB5, 0x40, 0x0A, 0, 0, 0, 0, 0];
 
     #[test]

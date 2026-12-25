@@ -13,6 +13,8 @@
 pub enum Command {
     IdentifyController,
     IdentifyNamespace { nsid: u32 },
+    /// The UUID List (CNS 17h). Only for a drive that says it has one.
+    UuidList,
     Log { id: u8, length: usize },
     /// `select`: 0 current, 2 saved, 3 supported capabilities.
     Feature { id: u8, select: u8, length: usize },
@@ -21,13 +23,13 @@ pub enum Command {
 impl Command {
     pub fn length(self) -> usize {
         match self {
-            Command::IdentifyController | Command::IdentifyNamespace { .. } => 4096,
+            Command::IdentifyController | Command::IdentifyNamespace { .. } | Command::UuidList => 4096,
             Command::Log { length, .. } | Command::Feature { length, .. } => length,
         }
     }
     pub(crate) fn valid(self) -> bool {
         match self {
-            Command::IdentifyController => true,
+            Command::IdentifyController | Command::UuidList => true,
             Command::IdentifyNamespace { nsid } => nsid != 0,
             Command::Log { length, .. } => (4..=4096).contains(&length) && length % 4 == 0,
             Command::Feature { select, length, .. } => matches!(select, 0 | 2 | 3) && length <= 4096,
@@ -38,6 +40,7 @@ impl Command {
         let (opcode, nsid, cdw10) = match self {
             Command::IdentifyController => (0x06, 0, 1),
             Command::IdentifyNamespace { nsid } => (0x06, nsid, 0),
+            Command::UuidList => (0x06, 0, 0x17),
             Command::Log { id, length } => (0x02, u32::MAX, ((length as u32 / 4 - 1) << 16) | RETAIN_EVENT | u32::from(id)),
             // Error Recovery (05h) is a setting of the namespace, the others here are of the controller.
             Command::Feature { id, select, .. } => (0x0A, u32::from(id == 5), u32::from(select) << 8 | u32::from(id)),
@@ -96,6 +99,7 @@ pub fn query_request(property: u32, command: Command) -> Option<Vec<u8>> {
     let (kind, value, sub) = match command {
         Command::IdentifyController => (1, 1, 0),
         Command::IdentifyNamespace { nsid } => (1, 0, nsid),
+        Command::UuidList => (1, 0x17, 0),
         Command::Log { id, .. } => (2, u32::from(id), 0),
         Command::Feature { id, select, .. } => (3, u32::from(select) << 8 | u32::from(id), 0),
     };
@@ -322,14 +326,21 @@ pub fn scsi_request(scsi: &Scsi) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-pub fn scsi_reply(buffer: &[u8], length: usize) -> Result<Vec<u8>, BadReply> {
-    if buffer.len() < SPT_DATA + length {
+/// The data of an answered SCSI_PASS_THROUGH, as much of it as came. `returned` is what the call gave back: the buffer
+/// starts as the request, so its transfer length alone still reads as asked for when nothing was written.
+pub fn scsi_reply(buffer: &[u8], returned: usize, scsi: &Scsi) -> Result<Vec<u8>, BadReply> {
+    let asked = scsi.out.as_ref().map_or(scsi.length, Vec::len);
+    if buffer.len() < SPT_DATA + asked || returned < SPT_SIZE {
         return Err(BadReply::Malformed);
     }
     if buffer[2] != 0 {
         return Err(BadReply::Driver(u32::from(buffer[2])));
     }
-    Ok(buffer[SPT_DATA..SPT_DATA + length].to_vec())
+    let moved = (u32::from_le_bytes([buffer[12], buffer[13], buffer[14], buffer[15]]) as usize).min(asked);
+    if scsi.out.is_some() {
+        return if moved < asked { Err(BadReply::Malformed) } else { Ok(Vec::new()) };
+    }
+    Ok(buffer[SPT_DATA..SPT_DATA + moved.min(returned.saturating_sub(SPT_DATA))].to_vec())
 }
 
 /// Whether the adapter said that it does not know the command: illegal request, invalid operation code.

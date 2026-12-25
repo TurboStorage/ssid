@@ -17,7 +17,9 @@ const DriveHealth = (() => {
   }
   const heatTone = (smart, limits) => ({ hot: "bad", cold: "bad", warm: "warn", fine: "on" })[heat(smart, limits)] || "";
 
-  // disk: { health, smart, sanitize }. sanitize is what DriveSanitize says while one runs or after it failed. limits: { warningC, criticalC } from the drive, when it was checked. The worst reason comes first.
+  const clock = (at) => new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+  // disk: { health, smart, smartAt, smartOld, sanitize }. smartOld: a later read of the drive failed, so smart is what it said at smartAt. sanitize is what DriveSanitize says while one runs or after it failed. limits: { warningC, criticalC } from the drive, when it was checked. The worst reason comes first.
   function reasons(disk, limits) {
     const smart = disk?.smart?.ok === false ? {} : disk?.smart || {}, bits = Number(smart.criticalWarning) || 0, group = Number(smart.groupWarning) || 0, found = [], add = (id, say) => found.push({ id, word: WORDS[id][0], short: WORDS[id][2], say });
     const errors = String(smart.mediaErrors ?? "0"), known = smart.temperatureC != null, celsius = Number(smart.temperatureC), state = heat(smart, limits);
@@ -42,22 +44,26 @@ const DriveHealth = (() => {
   }
 
   function of(disk, limits) {
-    const why = reasons(disk, limits), system = String(disk?.health || ""), read = disk?.smart?.ok === true, erasing = !why.length && !!disk?.sanitize, healthy = !why.length && !erasing && read && OK.test(system);
-    // Without the drive's own health log nobody asked the drive, so the system's word alone does not make it healthy.
-    const calm = erasing ? "Erasing" : healthy ? "Healthy" : !read && OK.test(system) ? "Not read" : SILENT.test(system) ? (system === "Not checked" ? "Not read" : "Unknown") : system;
-    return { why, attention: why.length > 0, healthy, erasing, unread: !why.length && !healthy && !erasing, onlyHot: why.length === 1 && why[0].id === "hot", tone: why.length ? "bad" : healthy ? "ok" : "off",
-      word: why.length ? why[0].word : calm, short: why.length ? why[0].short : calm,
-      badge: why.length ? "Needs attention: " + (why.length > 1 ? why.length + " warnings" : why[0].word.toLowerCase()) : "" };
+    const why = reasons(disk, limits), system = String(disk?.health || ""), asked = disk?.smart?.ok === true || !!disk?.ata, erasing = !why.length && !!disk?.sanitize, when = disk?.smartOld && disk?.smart?.ok === true && disk.smartAt ? clock(disk.smartAt) : "", old = !!when && !why.length && !erasing, healthy = !why.length && !erasing && !old && asked && OK.test(system);
+    // Only the drive's own health log is its own word. For a SATA drive the system's word is shown as what it is.
+    const bySystem = healthy && disk?.smart?.ok !== true;
+    // Without the drive's own health log nobody asked the drive, so the system's word alone does not make it healthy. A SATA drive's values hold no verdict of their own.
+    const calm = erasing ? "Erasing" : old ? "Old" : healthy ? "Healthy" : !asked && OK.test(system) ? "Not read" : disk?.ata && SILENT.test(system) ? "No verdict" : SILENT.test(system) ? (system === "Not checked" ? "Not read" : "Unknown") : system;
+    return { why, attention: why.length > 0, healthy, erasing, silent: calm === "No verdict" && !why.length, old, bySystem, unread: !why.length && !healthy && !erasing && !old && calm !== "No verdict", onlyHot: why.length === 1 && why[0].id === "hot", tone: why.length ? "bad" : healthy && !bySystem ? "ok" : "off",
+      word: why.length ? why[0].word : old ? "Old values, read at " + when : bySystem ? "Healthy, says " + (disk.linuxDevice ? "Linux" : "Windows") : calm, short: why.length ? why[0].short : calm,
+      // The small line under the short word: when an old reading is from, or who says so.
+      note: when ? "from " + when : bySystem ? "says " + (disk.linuxDevice ? "Linux" : "Windows") : "",
+      badge: why.length ? "Needs attention: " + (why.length > 1 ? why.length + " warnings" : why[0].word.toLowerCase()) + (when ? ", old values from " + when : "") : "" };
   }
 
   // states: what of() gave for every drive. One kind of problem is named, several are counted together.
   function count(states) {
-    const bad = states.filter((state) => state.attention), kinds = new Set(bad.map((state) => state.why[0].id)), unread = states.filter((state) => state.unread).length, healthy = states.filter((state) => state.healthy).length, erasing = states.filter((state) => state.erasing).length;
-    const quiet = [erasing && erasing + " erasing", unread && unread + " not read"].filter(Boolean).join(", ");
+    const bad = states.filter((state) => state.attention), kinds = new Set(bad.map((state) => state.why[0].id)), unread = states.filter((state) => state.unread).length, silent = states.filter((state) => state.silent).length, healthy = states.filter((state) => state.healthy).length, erasing = states.filter((state) => state.erasing).length, old = states.filter((state) => state.old).length, said = states.filter((state) => state.bySystem).length;
+    const quiet = [erasing && erasing + " erasing", old && old + " old", unread && unread + " not read", silent && silent + " without a verdict", said && said + " by " + states.find((state) => state.bySystem).note.replace("says ", "")].filter(Boolean).join(", ");
     const rest = !bad.length ? quiet : kinds.size === 1 ? bad.length + " " + WORDS[[...kinds][0]][1] : bad.length + (bad.length === 1 ? " needs attention" : " need attention");
     const text = healthy + " of " + states.length + " healthy" + (rest ? ", " + rest : "");
-    // short fits the narrow All drives card, which has room to name heat but not every other warning.
-    return { healthy, total: states.length, bad: bad.length, unread, rest, text, short: !bad.length ? healthy + " of " + states.length + " healthy" + (quiet ? ", " + quiet.split(", ")[0] : "") : kinds.size === 1 && kinds.has("hot") ? text : bad.length + " of " + states.length + (bad.length === 1 ? " needs" : " need") + " attention" };
+    // short fits the narrow All drives card, which has room to name heat but not every other warning, nor who says so.
+    return { healthy, total: states.length, bad: bad.length, unread, rest, text, short: !bad.length ? healthy + " of " + states.length + " healthy" + (quiet && !/^\d+ by /.test(quiet) ? ", " + quiet.split(", ")[0] : "") : kinds.size === 1 && kinds.has("hot") ? text : bad.length + " of " + states.length + (bad.length === 1 ? " needs" : " need") + " attention" };
   }
   return { reasons, of, count, tempTone, heat, heatTone };
 })();

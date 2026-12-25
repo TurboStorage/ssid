@@ -54,6 +54,30 @@ pub fn temperature(attributes: &[Attribute]) -> Option<i32> {
     [194, 190].iter().find_map(|id| attributes.iter().find(|a| a.id == *id)).map(|a| (a.raw & 0xFF) as i32).filter(|c| (1..120).contains(c))
 }
 
+/// What an attribute counts, for the numbers most makers use the same way. The standard leaves their meaning to the maker.
+pub fn name(id: u8) -> Option<&'static str> {
+    Some(match id {
+        1 => "Read errors",
+        5 => "Remapped sectors",
+        9 => "Hours on",
+        12 => "Power cycles",
+        187 => "Errors it could not correct",
+        190 | 194 => "Temperature",
+        196 => "Remap events",
+        197 => "Sectors waiting for a remap",
+        198 => "Sectors it could not correct",
+        199 => "Cable errors (CRC)",
+        241 => "Written by the computer",
+        242 => "Read by the computer",
+        _ => return None,
+    })
+}
+
+/// The plain counter of an attribute. Some drives keep other numbers in the upper bytes.
+pub fn count(attributes: &[Attribute], id: u8) -> Option<u64> {
+    attributes.iter().find(|a| a.id == id).map(|a| a.raw & 0xFFFF_FFFF)
+}
+
 /// Power-on hours. Some drives keep other counters in the upper bytes of the raw value.
 pub fn hours(attributes: &[Attribute]) -> Option<u64> {
     attributes.iter().find(|a| a.id == 9).map(|a| a.raw & 0xFFFF_FFFF)

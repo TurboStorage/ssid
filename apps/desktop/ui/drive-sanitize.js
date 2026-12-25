@@ -33,7 +33,7 @@ const DriveSanitize = (() => {
   function lines(state) {
     if (state.state === "failed") return [
       ["What it means", "The erase failed, so old data may still be there. The drive can refuse reads and writes until a new Sanitize finishes."],
-      ["What you can do", "Look for newer firmware from the drive's maker, then run the Sanitize again with the tool that started it. SSID never erases."],
+      ["What you can do", "Look for newer firmware from the drive's maker, then run the Sanitize again with the tool that started it. SSID has no function that erases."],
     ];
     if (state.state === "running") return [["What it means", "The drive is erasing everything it holds. " + REFUSES], ["What you can do", "Leave it powered and wait."]];
     return [

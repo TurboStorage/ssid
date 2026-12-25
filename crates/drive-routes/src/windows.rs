@@ -71,6 +71,8 @@ const fn pci(id: u32) -> PropertyKey {
 }
 
 const QUERY_PROPERTY: u32 = 0x002D_1400;
+/// IOCTL_DISK_GET_DRIVE_GEOMETRY_EX. It needs no right to the disk.
+const DRIVE_SIZE: u32 = 0x0007_00A0;
 const DEVICE_NUMBER: u32 = 0x002D_1080;
 const SCSI_ADDRESS: u32 = 0x0004_1018;
 const SCSI_MINIPORT: u32 = 0x0004_D008;
@@ -260,6 +262,30 @@ fn filter(service: &str) -> Filter {
     }
     files().push(found.clone());
     found
+}
+
+/// What Windows says about the disk with this number now. None when a part of it is missing.
+pub fn seal(number: u32) -> Option<crate::Seal> {
+    let disk = Handle::open(&format!(r"\\.\PhysicalDrive{number}"), 0).ok()?;
+    let listed = listed(&disk).filter(|listed| !listed.serial.is_empty())?;
+    // DISK_GEOMETRY_EX: 24 bytes of geometry, then the size.
+    let mut out = [0u8; 256];
+    let got = disk.control(DRIVE_SIZE, &[], &mut out).ok()?;
+    let bytes = u64::from_le_bytes(out[..got].get(24..32)?.try_into().ok()?);
+    let node = disk_node(number)?;
+    let id = device_id(node)?;
+    let instance = String::from_utf16_lossy(&id[..id.iter().position(|unit| *unit == 0)?]);
+    let arrived = property(node, &ARRIVED).filter(|time| !time.is_empty())?;
+    Some(crate::Seal { number, listed, bytes, instance, arrived })
+}
+
+/// The seal of every disk that has one.
+pub fn seals() -> Vec<crate::Seal> {
+    interfaces(&DISKS).iter().filter_map(|path| {
+        let mut out = [0u8; 12];
+        Handle::open(path, 0).ok()?.control(DEVICE_NUMBER, &[], &mut out).ok()?;
+        seal(word(&out, 4))
+    }).collect()
 }
 
 /// The PCIe link of the drive: speed as a generation, and lanes; now and at most.
@@ -464,8 +490,8 @@ impl Send<'_> {
             let request = frames::scsi_request(command).ok_or(Failure::Refused)?;
             let mut out = request.clone();
             let start = Instant::now();
-            disk.control(SCSI_PASS_THROUGH, &request, &mut out).map_err(|error| bridge::after_failure(self.driver, start.elapsed(), matches!(error, SEMAPHORE_TIMEOUT | TIMEOUT), failure(error)))?;
-            answers.push(frames::scsi_reply(&out, command.length).map_err(|_| {
+            let returned = disk.control(SCSI_PASS_THROUGH, &request, &mut out).map_err(|error| bridge::after_failure(self.driver, start.elapsed(), matches!(error, SEMAPHORE_TIMEOUT | TIMEOUT), failure(error)))?;
+            answers.push(frames::scsi_reply(&out, returned, command).map_err(|_| {
                 let refused = if frames::unknown_command(frames::scsi_sense(&out)) { Failure::UnknownCommand } else { Failure::Refused };
                 bridge::after_failure(self.driver, start.elapsed(), false, refused)
             })?);
@@ -478,9 +504,7 @@ impl Send<'_> {
     }
     fn wrapped(&self, wrapping: Wrapping, command: Command) -> Result<Reply, Failure> {
         let commands = frames::scsi_commands(wrapping, command).ok_or(Failure::Refused)?;
-        let mut data = self.scsi(&commands)?.pop().ok_or(Failure::Refused)?;
-        data.truncate(command.length());
-        Ok(Reply { data, dw0: 0 })
+        bridge::whole(self.scsi(&commands)?.pop().ok_or(Failure::Refused)?, command.length())
     }
 }
 

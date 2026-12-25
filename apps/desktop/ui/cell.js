@@ -99,7 +99,7 @@ const Cell = (() => {
     const lines = [], page = byId("live-details");
     const about = (drive) => {
       const smart = smartOf(drive), facts = DriveDetail.flashFacts(drive, state.readings.get(drive.controllerToken));
-      return ["Drive " + (state.liveDisks.indexOf(drive) + 1) + ": " + driveName(drive), drive.model, driveSize(drive.sizeBytes), "driver " + DriveWays.driver(drive).name, drive.cable ? "cable " + DriveWays.cable(drive) : "", linkText(drive) + (linkCanDoMore(drive) ? " (can do PCIe " + drive.maxLinkSpeed + ".0)" : ""), healthOf(drive).attention ? healthOf(drive).badge.toLowerCase() + ". " + Settings.warm(healthOf(drive).why.map((reason) => reason.say).join(" ")) : "health " + healthWord(drive),
+      return ["Drive " + (state.liveDisks.indexOf(drive) + 1) + ": " + driveName(drive), drive.model, driveSize(drive.sizeBytes), "driver " + DriveWays.driver(drive).name, drive.cable ? "cable " + DriveWays.cable(drive) : "", linkText(drive) + (linkCanDoMore(drive) ? " (can do PCIe " + drive.maxLinkSpeed + ".0)" : ""), healthOf(drive).attention ? healthOf(drive).badge.toLowerCase() + ". " + Settings.warm(healthOf(drive).why.map((reason) => reason.say).join(" ")) : "health: " + healthOf(drive).word,
         smart && smart.percentageUsed + "% of rated life used", smart?.temperatureC != null && Settings.warm(smart.temperatureC + " °C"), smart && "spare " + smart.availableSparePercent + "%", smart && terabytes(smart.hostWrittenBytes) + " written", smart && terabytes(smart.hostReadBytes) + " read",
         smart && wholeNumber(smart.powerOnHours) + " hours on", smart && wholeNumber(smart.mediaErrors) + " media errors", facts.controller && "controller " + facts.controller, facts.mts && "flash speed " + facts.mts + " MT/s" + (facts.spec?.limit ? " of " + facts.spec.limit : ""),
         !drive.controllerToken ? "cannot be checked in detail" : !state.readings.has(drive.controllerToken) && "not checked in detail yet"].filter(Boolean).join(", ");
@@ -133,7 +133,7 @@ const Cell = (() => {
   function offered(action, view) {
     const drive = action.drive ? view.drives[action.drive - 1] : null;
     if (action.drive && !drive) return null;
-    const text = { open_drive: ["Open " + drive?.name, "Open"], open_area: ["Open " + AREA_NAMES[action.area] + " of " + drive?.name, "Open"], check_drive: ["Check " + drive?.name + " in detail. This only reads.", "Check"], check_all: ["Check every drive in detail. This only reads.", "Check all"], open_settings: ["Open the settings", "Open"] }[action.kind];
+    const text = { open_drive: ["Open " + drive?.name, "Open"], open_area: ["Open " + AREA_NAMES[action.area] + " of " + drive?.name, "Open"], check_drive: ["Check " + drive?.name + " in detail. SSID has no function that writes or erases your data.", "Check"], check_all: ["Check every drive in detail. SSID has no function that writes or erases your data.", "Check all"], open_settings: ["Open the settings", "Open"] }[action.kind];
     return text ? { kind: action.kind, area: action.area, key: drive?.key, text: text[0], button: text[1] } : null;
   }
   /* Does a step the person pressed. Returns why it was not possible, or nothing. */
@@ -470,7 +470,7 @@ const Cell = (() => {
     const programs = files.programs.map((path) => [path, path]);
     if (program && !files.programs.includes(program)) programs.push([program, program]);
     const which = options([["small", "Qwen3 1.7B, 1.3 GB, quick"], ["large", "Qwen3 8B, 5.0 GB, better answers"], ["url", "A file on Hugging Face"]], drafts.which || "small", (value) => { drafts.which = value; Settings.redraw(); });
-    const url = field("cell-file-url", "set-wide", "", "https://huggingface.co/.../model.gguf"), busy = ["finding", "loading", "unpacking"].includes(live.download?.stage);
+    const url = field("cell-file-url", "set-wide", "", "https://huggingface.co/.../model.gguf"), busy = ["finding", "checking", "loading", "unpacking"].includes(live.download?.stage);
     const fetchIt = async (what) => { try { await invoke("ssid_cell_download", { which: what, url: url.value, program: what !== "program" && !get("cellProgram") && !files.program }); await watch(); } catch (error) { note(String(error?.message || error)); } };
     const get1 = loose(busy ? "Stop" : "Download", () => busy ? invoke("ssid_cell_download_cancel") : fetchIt(which.value)), getProgram = loose("Download", () => fetchIt("program"));
     which.disabled = getProgram.disabled = busy;
@@ -505,6 +505,7 @@ const Cell = (() => {
   const downloadText = () => {
     const now = live.download;
     if (now?.stage === "finding") return "Looking for " + now.what + ".";
+    if (now?.stage === "checking") return "Checking the file that is already there: " + Math.floor(now.done / now.total * 100) + "%.";
     if (now?.stage === "loading") return now.what + ": " + gigabytes(now.done) + " of " + gigabytes(now.total) + ", " + Math.floor(now.done / now.total * 100) + "%.";
     if (now?.stage === "unpacking") return "Unpacking " + now.what + ".";
     if (now?.stage === "error") return now.error;
@@ -530,7 +531,7 @@ const Cell = (() => {
     if (engine) engine.textContent = engineText();
     if (load) load.textContent = downloadText();
     if (bar) bar.firstChild.style.width = (now.download?.total ? now.download.done / now.download.total * 100 : 0) + "%";
-    if (engine?.isConnected && byId("settings").open || ["finding", "loading", "unpacking"].includes(now.download?.stage)) watching = setTimeout(() => void watch(), 500);
+    if (engine?.isConnected && byId("settings").open || ["finding", "checking", "loading", "unpacking"].includes(now.download?.stage)) watching = setTimeout(() => void watch(), 500);
   }
 
   const lists = {};

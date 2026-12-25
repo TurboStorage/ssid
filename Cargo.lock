@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "drive-routes"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "dtoa"
@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "ssid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "ssid-service",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "ssid-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "uuid",
@@ -3339,8 +3339,10 @@ dependencies = [
 
 [[package]]
 name = "ssid-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "base64 0.23.1",
+ "cairo-rs",
  "drive-routes",
  "getrandom 0.4.4",
  "keyring",
@@ -3353,6 +3355,7 @@ dependencies = [
  "tauri-build",
  "unrar",
  "ureq",
+ "webkit2gtk",
  "webview2-com",
  "windows",
  "windows-core",
@@ -3361,7 +3364,7 @@ dependencies = [
 
 [[package]]
 name = "ssid-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "ssid-core",
@@ -3370,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "ssid-vlo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ssid-core",
 ]

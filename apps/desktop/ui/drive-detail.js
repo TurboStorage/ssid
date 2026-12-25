@@ -81,6 +81,8 @@ const DriveDetail = (() => {
     "Warning temperature": "From here the drive slows itself down.",
     "Critical temperature": "From here the drive may switch itself off.",
     "Longest self-test": "Time the drive needs for its full test.",
+    "Remapped sectors": "Places the drive replaced with spare ones because they were worn or bad.",
+    "SD Express Speed Class": "This memory card says it can keep up a promised minimum speed over PCIe.",
     "Flash speed limit": "Fastest flash bus the controller maker lists for this chip.",
     "Average read": "Data read divided by the number of read commands. Small values mean many small files or random access.",
     "Average write": "Data written divided by the number of write commands.",
@@ -258,8 +260,8 @@ const DriveDetail = (() => {
   function tone(label, value) {
     const text = String(value ?? "").trim();
     if (/edia encryption/.test(label) && /^Not reported/.test(text)) return "no";
-    if (/^BitLocker/.test(label) && /FullyDecrypted|FullyEncrypted/.test(text)) return /FullyDecrypted/.test(text) ? "no" : /[|\/] Off/.test(text) ? "warn" : "on";
-    if (/^(Unknown|Unavailable|Not reported|Not returned|Not tracked|Not read|Unconfirmed|Needs administrator|None recorded)/i.test(text) || /Run as administrator/.test(text)) return "none";
+    if (label === "BitLocker") return DriveWays.bitlockerTone(text);
+    if (/^(Unknown|Unavailable|Not reported|Not returned|Not tracked|Not read|Not checked|Not known|No verdict|Unconfirmed|Needs administrator|None recorded)/i.test(text) || /Run as administrator/.test(text)) return "none";
     if (PLAIN.has(label)) return "";
     const number = Number(text.replace(/[^\d.]/g, "").replace(/\.$/, ""));
     if (/^(Media errors|Uncorrectable|Went bad in use|Bad in use|Heavy slowdowns)$/.test(label)) return /[1-9]/.test(text) ? "bad" : "on";
@@ -540,14 +542,14 @@ const DriveDetail = (() => {
         ["Largest single transfer", c.maxTransferKiB == null ? "No limit" : size(c.maxTransferKiB)], ["Firmware slots", whole(c.firmwareSlots)], ["Slot 1 is factory only", c.slot1ReadOnly ? "Yes" : "No"], ["Firmware update without restart", c.activateWithoutReset ? "Supported" : "Not supported"],
         ["Error log size", whole(c.errorLogEntries) + " entries"], ["Total flash space offered", bytes(c.capacityBytes)], ["Space not assigned", c.unallocatedBytes == null ? "Does not apply" : Number(c.unallocatedBytes) ? bytes(c.unallocatedBytes) : "None"],
         ["Host memory wanted", c.hostMemoryPreferredKiB ? size(c.hostMemoryPreferredKiB) : "None"], ["Host memory minimum", c.hostMemoryMinimumKiB ? size(c.hostMemoryMinimumKiB) : "None"], ["Longest self-test", known(c.selfTestMinutes, " minutes")],
-        ["Board vendor ID", c.boardVendorId], ["Company ID (OUI)", c.ieeeOui], ["Atomic write", c.atomicWriteBlocks >= 65536 ? "Any size" : whole(c.atomicWriteBlocks) + " blocks"], ["After power loss", whole(c.atomicWritePowerFailBlocks) + (c.atomicWritePowerFailBlocks === 1 ? " block" : " blocks")],
+        ...(detail.sdExpressSpeedClass ? [["SD Express Speed Class", "Supported"]] : []), ["Board vendor ID", c.boardVendorId], ["Company ID (OUI)", c.ieeeOui], ["Atomic write", c.atomicWriteBlocks >= 65536 ? "Any size" : whole(c.atomicWriteBlocks) + " blocks"], ["After power loss", whole(c.atomicWritePowerFailBlocks) + (c.atomicWritePowerFailBlocks === 1 ? " block" : " blocks")],
       ]);
       add("Optional commands", "controller", "ctrl", [...c.adminCommands, ...c.ioCommands].map((item) => [item.name, item.on ? "Supported" : "Not supported"]));
       add("Temperature limits", "power", "link", [["Warning temperature", c.warningC == null ? "Not reported" : c.warningC + " °C"], ["Critical temperature", c.criticalC == null ? "Not reported" : c.criticalC + " °C"], ["Host can set heat limits", c.hostThermal ? "Supported" : "Not supported"],
         ...(c.hostThermal ? [["Range it accepts", c.hostThermalMinC + " to " + c.hostThermalMaxC + " °C"]] : []), ...(h ? [["Light slowdowns", whole(h.lightThrottles) + (h.lightThrottles ? ", " + whole(h.lightThrottleSeconds) + " s" : "")], ["Heavy slowdowns", whole(h.heavyThrottles) + (h.heavyThrottles ? ", " + whole(h.heavyThrottleSeconds) + " s" : "")]] : [])]);
       const erase = add("Built-in erase", "security", "sec", [["Sanitize, new key", c.sanitizeCrypto ? "Supported" : "Not supported"], ["Sanitize, erase blocks", c.sanitizeBlock ? "Supported" : "Not supported"], ["Sanitize, overwrite", c.sanitizeOverwrite ? "Supported" : "Not supported"], ["Format command", c.adminCommands[1].on ? "Supported" : "Not supported"], ["Format with a new key", c.formatCrypto ? "Supported" : "Not supported"],
         ...(detail.sanitize ? [["Last sanitize", detail.sanitize.status], ...(/^Finished/.test(detail.sanitize.status) ? [["Written to since then", detail.sanitize.nothingWrittenSince ? "Nothing" : "New data"]] : []), ["Time to erase blocks", detail.sanitize.blockSeconds == null ? "Not reported" : time(detail.sanitize.blockSeconds * 1e6)], ["Time to overwrite", detail.sanitize.overwriteSeconds == null ? "Not reported" : time(detail.sanitize.overwriteSeconds * 1e6)]] : [])]);
-      erase.append(el("p", "muted", "What the drive offers. SSID never erases anything."));
+      erase.append(el("p", "muted", "What the drive offers. SSID has no function that erases."));
     }
     if (detail.features?.length) add("Settings now", "controller", "ctrl", detail.features.map((f) => [f.name, f.value]));
     if (n) {
@@ -574,5 +576,13 @@ const DriveDetail = (() => {
     return { charts: groups, sections };
   }
 
-  return { TIPS, describe, tipIcon, tone, flashFacts, build, tempTone, hideTip };
+  /* A SATA drive's SMART table as it is. Only names that makers share are given. */
+  function sata(ata) {
+    const fold = section("SMART values", "overview", "ctrl");
+    fold.append(table(["Number", "What it counts", "Value", "Worst", "Raw"], ata.attributes.map((row) => [row.id, row.name || "Known to the maker only", row.value, row.worst, whole(row.raw)])));
+    fold.append(el("p", "muted", "Value and Worst start high and fall as the drive ages. What a raw number means is up to the maker. Some drives keep several counts in one."));
+    return fold;
+  }
+
+  return { TIPS, describe, tipIcon, tone, flashFacts, build, sata, tempTone, hideTip };
 })();

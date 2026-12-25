@@ -81,6 +81,39 @@ const DriveWays = (() => {
     return { name: "Not known", state: null, asks, note: asks + " The storage driver did not pass on the setting." + (usb ? design : "") };
   }
 
-  return { cable, cableRate, inside, limit, short, driver, filters, filterList, hostMemory, now, best };
+  /* ---- BitLocker ---- */
+  const CIPHERS = { Aes128: "AES 128", Aes256: "AES 256", XtsAes128: "XTS-AES 128", XtsAes256: "XTS-AES 256", Hardware: "by the drive itself" };
+  /* One volume in plain words. Windows gives its state, protection, lock, progress and cipher as separate names. */
+  function bitlockerVolume(v) {
+    const status = v.volumeStatus || "", share = v.encryptionPercentage == null ? "" : ", " + v.encryptionPercentage + "% encrypted", cipher = CIPHERS[v.encryptionMethod] ? ", " + CIPHERS[v.encryptionMethod] : "";
+    const guard = v.protectionStatus === "On" ? ", protection on" : v.protectionStatus === "Off" ? ", protection off" : "";
+    const words = v.reason === "administrator-required" ? "Needs administrator rights"
+      : v.lockStatus === "Locked" ? "Encrypted and locked"
+      : status === "FullyDecrypted" ? "Not encrypted"
+      : status.startsWith("FullyEncrypted") ? "Encrypted" + guard + cipher
+      : /^(En|De)cryptionInProgress$/.test(status) ? (status[0] === "E" ? "Being encrypted" : "Being decrypted") + share + guard
+      : /^(En|De)cryptionPaused$/.test(status) ? (status[0] === "E" ? "Encryption paused" : "Decryption paused") + share + guard
+      : "Unknown";
+    return (v.mountPoint ? v.mountPoint + " " : "") + words;
+  }
+  const bitlocker = (disk) => !disk.driveLetters?.length ? "No volume with a drive letter" : known(disk.bitlockerVolumes).map(bitlockerVolume).join("; ") || "Unknown";
+  // SanDisk and WD controllers and Marvell's 88SS1092 and 88SS1093: neither SSID nor VLO's tools have a flash read for them.
+  // A drive maker can put its own number on the controller; the board's number then names the chip.
+  function noFlashRead(disk) {
+    return [disk.pciController, disk.boardController].some((id) => /^(15b7:|1b4b:109[23]$)/i.test(id || ""));
+  }
+
+  function bitlockerTone(text) {
+    if (/protection off|Being |paused/.test(text)) return "warn";
+    return /: Encrypted/.test(text) ? "on" : /Not encrypted/.test(text) ? "no" : "none";
+  }
+
+  const hostMemoryLine = (disk, result) => { const { name, note } = hostMemory(disk, result); return name + ". " + note; };
+  /* The rows of a drive's details are drawn with the drive list. A check brings the answer later, so the row that waited for it is written again. */
+  function tellHostMemory(rows, disk, result) {
+    for (const row of rows) if (row.firstChild.textContent === "Host memory") row.lastChild.textContent = hostMemoryLine(disk, result);
+  }
+
+  return { cable, cableRate, inside, limit, short, driver, filters, filterList, hostMemory, hostMemoryLine, tellHostMemory, bitlocker, bitlockerTone, noFlashRead, now, best };
 })();
 if (typeof module !== "undefined") module.exports = DriveWays;

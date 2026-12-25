@@ -214,7 +214,7 @@ fn dies_from_ids(ids: &[[u8; 3]]) -> Option<u32> {
     dies.all(|d| d == Some(first)).then_some(first)
 }
 
-const EXPERIMENTAL: &str = "Experimental: SSID was never tested with this controller, so these values can be wrong.";
+const EXPERIMENTAL: &str = "Experimental: SSID has had too little testing on this controller, so its values can still be wrong.";
 
 /// The answer for a page that came back but fits no layout SSID knows.
 fn unknown_page(controller: Option<String>, firmware: Option<String>) -> Value {

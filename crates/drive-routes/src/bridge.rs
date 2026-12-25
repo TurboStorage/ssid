@@ -276,7 +276,7 @@ pub fn reply(chip: Chip, full: Full, data: &[u8], end: &[u8]) -> Result<Reply, B
     let mut length = full.length();
     match (chip, end.len()) {
         // The bridge's own page: its mark, then the result at 8 and the last word of the completion at 20.
-        (Chip::Jmicron, 512) if end.starts_with(b"NVME") => {
+        (Chip::Jmicron, 24..) if end.starts_with(b"NVME") => {
             entry[..4].copy_from_slice(&end[8..12]);
             entry[12..].copy_from_slice(&end[20..24]);
             length = full.for_jmicron().ok_or(BadReply::Malformed)?.length();
@@ -293,6 +293,15 @@ pub fn reply(chip: Chip, full: Full, data: &[u8], end: &[u8]) -> Result<Reply, B
         data.resize(full.length(), 0);
     }
     Ok(Reply { data, dw0 })
+}
+
+/// A page from a short command: all of it, or nothing.
+pub(crate) fn whole(mut data: Vec<u8>, length: usize) -> Result<Reply, Failure> {
+    if data.len() < length {
+        return Err(Failure::Refused);
+    }
+    data.truncate(length);
+    Ok(Reply { data, dw0: 0 })
 }
 
 /// A command that took this long had no answer: SSID's own limit is ten seconds, and a bridge answers in milliseconds.
@@ -416,6 +425,16 @@ mod tests {
 
         let (reply, asked) = talk(Chip::Jmicron, IDENTIFY, |_| Err(Failure::Silent));
         assert_eq!((reply, asked), (Err(Failure::Silent), vec![0x85]), "nothing goes out after the first silence");
+    }
+    #[test]
+    fn a_page_or_completion_that_came_short_is_not_an_answer() {
+        assert_eq!(whole(vec![7; 600], 512).map(|reply| reply.data.len()), Ok(512));
+        assert_eq!((whole(vec![7; 511], 512), whole(Vec::new(), 512)), (Err(Failure::Refused), Err(Failure::Refused)));
+        assert_eq!(reply(Chip::Realtek, IDENTIFY, PAGE, &[0; 16]).map(|reply| reply.data.len()), Ok(4096));
+        for (data, end) in [(PAGE, &[][..]), (PAGE, &[0; 15][..]), (&PAGE[..4095], &[0; 16][..]), (&[][..], &[0; 16][..])] {
+            assert_eq!(reply(Chip::Realtek, IDENTIFY, data, end), Err(BadReply::Malformed));
+        }
+        assert_eq!(reply(Chip::Jmicron, IDENTIFY, PAGE, b"NVME"), Err(BadReply::Malformed));
     }
     #[test]
     fn descriptors_are_asked_for_once_until_the_adapter_is_plugged_in_again() {
