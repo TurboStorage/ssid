@@ -1,0 +1,17 @@
+/target/
+/dist/
+**/gen/
+*.pdb
+/private/
+*.capture
+*.bin
+*.log
+*.exe
+*.dll
+*.rar
+PLAN.md
+EVIDENCE.md
+PLAN-*.md
+
+# Saved drive pages with made-up serial numbers, used by tests.
+!crates/drive-routes/fixtures/*.bin

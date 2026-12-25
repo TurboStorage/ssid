@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SSID
+GenericName=SSD Inspector
+Comment=See what is inside an SSD: controller, flash, health and links
+Exec=/opt/ssid/ssid
+Icon=/opt/ssid/ssid.png
+Terminal=false
+Categories=System;HardwareSettings;Utility;
+Keywords=SSD;NVMe;flash;health;SMART;drive;

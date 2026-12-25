@@ -1,0 +1,29 @@
+{
+  "productName": "SSID",
+  "version": "0.1.0",
+  "identifier": "dev.storage.ssid",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "SSID · SSD Inspector",
+        "width": 1360,
+        "height": 940,
+        "minWidth": 940,
+        "minHeight": 680
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}
