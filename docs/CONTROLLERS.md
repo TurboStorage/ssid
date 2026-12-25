@@ -2,12 +2,12 @@
 
 Every NVMe drive shows its standard data: identity, health, temperatures, error log, firmware slots, features, power states, encryption support, Sanitize state and host memory.
 
-What more it shows depends on the controller. "SSID" means it reads this by itself. "Report" means you run a Windows tool by VLO and open the file it saves in SSID. "Experimental" means SSID has had too little testing on that controller, so its values can still be wrong. It shows only values that pass its checks.
+What more it shows depends on the controller. "SSID" means it reads this without another tool. On a Phison drive it does that only after you [press the button for it](LIMITS.md#what-ssid-sends-to-a-drive). "Report" means you run a Windows tool by VLO and open the file it saves in SSID. "Experimental" means SSID has had too little testing on that controller, so its values can still be wrong. It shows only values that pass its checks.
 
 | Controller | Read by SSID | From a VLO report | Tested |
 |---|---|---|---|
-| Phison E18, E27T | Controller, firmware, flash maker and layout, clocks, cycle limit, DRAM (E18) | Flash IDs, bad blocks, erase counts | E18 and E27T drives on Windows and Linux |
-| Phison NVMe, other | Experimental: controller, firmware, flash maker, channels, dies, clocks | Flash, bad blocks, erase counts | One E21 drive in a USB enclosure, on Windows. Reports from E12, E13, E16, E21 and E26 drives |
+| Phison E18, E27T | After you press the button: controller, firmware, flash maker and layout, clocks, cycle limit, DRAM (E18) | Flash IDs, bad blocks, erase counts | E18 and E27T drives on Windows and Linux |
+| Phison NVMe, other | After you press the button, experimental: controller, firmware, flash maker, channels, dies, clocks | Flash, bad blocks, erase counts | One E21 drive in a USB enclosure, on Windows. Reports from E12, E13, E16, E21 and E26 drives |
 | Silicon Motion SM2262 | Flash IDs, erase counts, bad block maps, extended health, DRAM type and maker | The same | Intel 760p, on Windows and Linux |
 | Silicon Motion NVMe, other | Experimental: controller, firmware, flash IDs, channels | Flash | Saved reports |
 | Maxio MAP1602 | | Flash | One saved report. SSID does not name the controller |

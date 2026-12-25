@@ -4,7 +4,7 @@
   <vendor>SSID</vendor>
   <action id="dev.storage.ssid.read-drives">
     <description>Read the controller, flash and health of drives</description>
-    <message>SSID needs administrator access to read inside your drives. It has no function that writes or erases your data.</message>
+    <message>SSID needs administrator access to read inside your drives.</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

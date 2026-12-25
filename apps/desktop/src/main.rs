@@ -10,6 +10,10 @@ mod fetch;
 mod folder;
 mod keys;
 mod local;
+mod phison;
+mod press;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod sent;
 mod settings;
 #[cfg(windows)]
 mod tool_run;
@@ -234,6 +238,10 @@ impl CachedIdentity {
         self.seal = after.iter().find(|seal| u64::from(seal.number) == self.disk_number && seal.belongs_to(self.size_bytes, &self.private_id) && before.contains(seal)).cloned();
         self
     }
+    /// The drive itself, whatever number or token it has now. This never leaves the program.
+    fn itself(&self) -> String {
+        format!("{} | {} | {} | {} | {}", self.private_id, self.model, self.firmware, self.size_bytes, self.inner.as_ref().map_or("", |inner| &inner.serial))
+    }
     /// SSID can send this drive's controller its own reads.
     fn sees_controller(&self) -> bool {
         self.bus == "NVMe" || self.inner.is_some()
@@ -362,6 +370,10 @@ impl Drop for QueryShell {
 /// Every call asks Windows again. Only the PowerShell process is kept, because starting it is the slow part.
 #[cfg(windows)]
 fn run_powershell_query_raw(query: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(list) = drive_routes::tape::list() {
+        return Ok(serde_json::from_str(&list).expect("a list"));
+    }
     static SHELL: Mutex<Option<QueryShell>> = Mutex::new(None);
     let mut shell = SHELL.lock().map_err(|_| "Windows live inventory is unavailable.".to_string())?;
     let mut answer = None;
@@ -600,6 +612,10 @@ fn linux_bus(transport: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn run_fixed_inventory_raw() -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(list) = drive_routes::tape::list() {
+        return Ok(serde_json::from_str(&list).expect("a list"));
+    }
     let output = Command::new("/usr/bin/lsblk")
         .args([
             "--json",
@@ -1093,9 +1109,31 @@ fn with_rights(what: &str, token: &str) -> Option<Result<Value, String>> {
     None
 }
 
+/// The list for the window's page. A helper's answer also says which drive is behind each token, and that part stays here.
+fn list_for_window() -> Result<Value, String> {
+    match with_rights("list", "") {
+        #[cfg(target_os = "linux")]
+        Some(answer) => answer.map(list_of_helper),
+        _ => live_inventory_internal(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_of_helper(mut answer: Value) -> Value {
+    press::name_drives(&answer["drives"]);
+    answer["list"].take()
+}
+
+#[cfg(target_os = "linux")]
+fn list_with_drives() -> Result<Value, String> {
+    let list = live_inventory_internal()?;
+    let drives: HashMap<String, String> = token_cache().lock().map(|cache| cache.iter().map(|(token, identity)| (token.clone(), identity.itself())).collect()).unwrap_or_default();
+    Ok(json!({"list": list, "drives": drives}))
+}
+
 #[tauri::command]
 async fn ssid_live_inventory() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| with_rights("list", "").unwrap_or_else(live_inventory_internal))
+    tauri::async_runtime::spawn_blocking(list_for_window)
         .await
         .map_err(|_| if cfg!(windows) { "Windows live inventory task failed." } else { "Live inventory task failed." }.to_string())?
 }
@@ -1268,6 +1306,17 @@ fn check_binding(info: &IdentifyInfo, identity: &CachedIdentity) -> Result<(), S
     Ok(())
 }
 
+/// The number in a disk's name need not be the number of its controller. A controller with another serial number than the one
+/// listed for the disk belongs to another drive. The system may write a serial number with other spaces and signs.
+#[cfg(any(target_os = "linux", test))]
+fn confirm_serial(info: &IdentifyInfo, identity: &CachedIdentity) -> Result<(), String> {
+    let plain = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    // The kernel's own name for the disk stands before the serial number.
+    let listed: String = identity.private_id.split_whitespace().filter(|word| !["eui.", "nvme.", "uuid."].iter().any(|kind| word.starts_with(kind))).map(plain).collect();
+    let said = plain(&info.serial);
+    if listed.is_empty() || !said.is_empty() && listed.contains(&said) { Ok(()) } else { Err("The controller has another serial number than the listed drive, so nothing was sent.".to_string()) }
+}
+
 fn row_matches(row: &Value, identity: &CachedIdentity) -> bool {
     row.get("diskNumber").and_then(Value::as_u64) == Some(identity.disk_number)
         && row_str(row, "model").as_deref() == Some(identity.model.as_str())
@@ -1345,6 +1394,40 @@ extern "system" {
     ) -> i32;
 }
 
+/// Every request this file sends to a drive on Windows leaves here. An error is Windows' own number.
+#[cfg(windows)]
+fn device_control(file: &std::fs::File, code: u32, buffer: &mut [u8]) -> Result<usize, i32> {
+    #[cfg(test)]
+    if let Some(answer) = drive_routes::tape::control(code, &buffer.to_vec(), buffer) {
+        return answer.map_err(|error| error as i32);
+    }
+    let mut returned: u32 = 0;
+    // SAFETY: the buffer is valid for its length in both directions, and the call waits for the result.
+    let status = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as *mut c_void,
+            code,
+            buffer.as_mut_ptr() as *mut c_void,
+            buffer.len() as u32,
+            buffer.as_mut_ptr() as *mut c_void,
+            buffer.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if status == 0 { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) } else { Ok(returned as usize) }
+}
+
+/// The disk itself. In a test with a made-up drive no disk is opened.
+#[cfg(windows)]
+fn disk_path(disk_number: u64) -> String {
+    #[cfg(test)]
+    if drive_routes::tape::running() {
+        return "NUL".to_string();
+    }
+    format!(r"\\.\PhysicalDrive{disk_number}")
+}
+
 #[cfg(windows)]
 fn open_routed(disk_number: u64) -> Result<drive_routes::Drive, String> {
     let number = u32::try_from(disk_number).map_err(|_| "Unable to open the selected physical drive.".to_string())?;
@@ -1408,6 +1491,12 @@ fn linux_controller(disk_number: u64) -> Result<(String, Option<std::fs::File>),
         return Err("Invalid NVMe controller number.".to_string());
     }
     let device = format!("/dev/nvme{}", disk_number % LINUX_PART);
+    #[cfg(test)]
+    let device = if drive_routes::tape::running() { "/dev/null".to_string() } else { device };
+    #[cfg(test)]
+    if drive_routes::tape::without_rights() {
+        return Ok((device, None));
+    }
     match std::fs::File::open(&device) {
         Ok(file) => Ok((device, Some(file))),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok((device, None)),
@@ -1417,12 +1506,17 @@ fn linux_controller(disk_number: u64) -> Result<(String, Option<std::fs::File>),
 
 #[cfg(target_os = "linux")]
 fn linux_nvme_run(disk_number: u64, command: &str, options: &[String]) -> Result<Vec<u8>, String> {
+    linux_nvme_on(&linux_controller(disk_number)?, command, options)
+}
+
+/// One read of a controller that is open already, so several of them go to the same one.
+#[cfg(target_os = "linux")]
+fn linux_nvme_on((device, controller): &(String, Option<std::fs::File>), command: &str, options: &[String]) -> Result<Vec<u8>, String> {
     linux_nvme::check(command, options).map_err(linux_refusal)?;
-    let (device, controller) = linux_controller(disk_number)?;
     if let Some(controller) = controller {
-        return linux_nvme::read(&controller, command, options).map(|(_, data)| data).map_err(linux_refusal);
+        return linux_nvme::read(controller, command, options).map(|(_, data)| data).map_err(linux_refusal);
     }
-    let output = linux_nvme_cli(&device, command, &[options, &["--raw-binary".to_string()]].concat())?;
+    let output = linux_nvme_cli(device, command, &[options, &["--raw-binary".to_string()]].concat())?;
     Ok(if command == "security-recv" { linux_security_data(output) } else { output })
 }
 
@@ -1440,6 +1534,10 @@ fn linux_refusal(refusal: linux_nvme::Refusal) -> String {
 /// The same read through nvme-cli and sudo, where sudo needs no password. It never prompts here.
 #[cfg(target_os = "linux")]
 fn linux_nvme_cli(device: &str, command: &str, options: &[String]) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if let Some(answer) = linux_nvme::cli_on_tape(command, options) {
+        return answer.map_err(linux_refusal);
+    }
     let output = Command::new("/usr/bin/sudo")
         .args(["-n", "/usr/sbin/nvme", command, device])
         .args(options)
@@ -1468,8 +1566,14 @@ fn linux_security_data(mut output: Vec<u8>) -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 fn linux_nvme_error(stderr: &str) -> String {
-    let line = stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
-    if line.starts_with("sudo:") || line.contains("Permission denied") {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    // sudo can warn about something else and start the tool all the same. Only these words mean that it did not.
+    const NOT_STARTED: [&str; 9] = ["password is required", "terminal is required", "not allowed", "not in the sudoers", "may not run", "command not found", "new privileges", "effective uid", "setuid"];
+    if lines.iter().any(|line| (line.starts_with("sudo:") || line.starts_with("Sorry, user")) && NOT_STARTED.iter().any(|words| line.contains(words))) {
+        return LINUX_NVME_ACCESS.to_string();
+    }
+    let line = lines.iter().find(|line| !line.starts_with("sudo:")).or(lines.first()).copied().unwrap_or("");
+    if line.contains("Permission denied") {
         return LINUX_NVME_ACCESS.to_string();
     }
     if line.is_empty() {
@@ -1605,19 +1709,17 @@ fn known_security_request(buf: &[u8], data_off: usize) -> bool {
 }
 #[cfg(windows)]
 fn open_drive_for_pass_through(disk_number: u64) -> Result<std::fs::File, String> {
-    std::fs::OpenOptions::new().read(true).access_mode(0xC000_0000).share_mode(3).open(format!(r"\\.\PhysicalDrive{disk_number}")).map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "administrator-required".to_string() } else { "Unable to open the selected physical drive.".to_string() })
+    std::fs::OpenOptions::new().read(true).access_mode(0xC000_0000).share_mode(3).open(disk_path(disk_number)).map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "administrator-required".to_string() } else { "Unable to open the selected physical drive.".to_string() })
 }
 #[cfg(windows)]
 fn spti_transfer(file: &std::fs::File, cdb: &[u8], send: Option<&[u8]>, length: usize, what: &str) -> Result<Vec<u8>, String> {
     let (mut buf, data_off) = spti_request(cdb, send, length);
     if !known_security_request(&buf, data_off) { return Err(format!("{what} request is none of SSID's reads.")); }
-    let mut returned: u32 = 0;
-    let status = unsafe { DeviceIoControl(file.as_raw_handle() as *mut std::ffi::c_void, IOCTL_SCSI_PASS_THROUGH, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len() as u32, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len() as u32, &mut returned, std::ptr::null_mut()) };
-    if status == 0 { let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0); if code == 5 || code == 1314 { return Err("administrator-required".to_string()); } return Err(format!("{what} request failed.")); }
+    let returned = device_control(file, IOCTL_SCSI_PASS_THROUGH, &mut buf).map_err(|code| if code == 5 || code == 1314 { "administrator-required".to_string() } else { format!("{what} request failed.") })?;
     if buf[2] != 0 { return Err(format!("SCSI status error during {what} request.")); }
     if send.is_some() { return Ok(Vec::new()); }
     let reported_transfer = read_u32_le(&buf, 12)? as usize;
-    let n = reported_transfer.min((returned as usize).saturating_sub(data_off)).min(length);
+    let n = reported_transfer.min(returned.saturating_sub(data_off)).min(length);
     Ok(buf[data_off..data_off + n].to_vec())
 }
 #[cfg(windows)]
@@ -1625,56 +1727,6 @@ fn spti_security_in(disk_number: u64, cdb: &[u8; 16], length: usize) -> Result<V
     spti_transfer(&open_drive_for_pass_through(disk_number)?, cdb, None, length, "Security IN")
 }
 
-/// One step of the Phison information page read: the 12-byte SCSI command, the bytes sent
-/// (none for a read) and the transfer length.
-#[cfg_attr(not(windows), allow(dead_code))]
-struct PsStep { cdb: [u8; 12], send: Option<Vec<u8>>, length: usize }
-
-/// The fixed six steps. A 64-byte command block goes out first, then its data phase, then a 16-byte
-/// completion comes back. The first command is a fixed request that the controller wants right before the page read: a fixed
-/// number, its check value and 512 zero bytes. The controller's locked pages stay locked after it.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn ps_system_steps() -> [PsStep; 6] {
-    let block = |bytes: &[(usize, u8)]| { let mut block = vec![0u8; 64]; for (offset, value) in bytes { block[*offset] = *value; } block };
-    let step = |stage: u8, send: Option<Vec<u8>>, length: usize| {
-        let mut cdb = [0u8; 12];
-        cdb[0] = if send.is_some() { 0xB5 } else { 0xA2 };
-        cdb[1] = 0xFE;
-        cdb[3] = stage;
-        cdb[6..10].copy_from_slice(&(length as u32).to_be_bytes());
-        PsStep { cdb, send, length }
-    };
-    let request = block(&[(0, 0xD0), (52, 0x6F), (53, 0xFE), (54, 0xEF), (55, 0xFA), (62, 0x91), (63, 0xD2)]);
-    let read = block(&[(0, 0xD2), (41, 0x04), (48, 0x80), (62, 0x72), (63, 0x09)]);
-    [
-        step(0xC0, Some(request), 64), step(0xC1, Some(vec![0u8; 512]), 512), step(0xC3, None, 16),
-        step(0xC0, Some(read), 64), step(0xC2, None, 4096), step(0xC3, None, 16),
-    ]
-}
-
-/// The completion's status word is its last two bytes, with the phase flag in bit 0. Other bytes may
-/// carry a command number.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn ps_completion_ok(completion: &[u8]) -> bool {
-    completion.len() == 16 && u16::from_le_bytes([completion[14], completion[15]]) >> 1 == 0
-}
-
-/// Stops at the first step that fails. Nothing is retried.
-#[cfg(windows)]
-fn ps_system_page(disk_number: u64, _tested: bool) -> Result<Vec<u8>, String> {
-    let file = open_drive_for_pass_through(disk_number)?;
-    let mut page = Vec::new();
-    for step in ps_system_steps() {
-        let data = spti_transfer(&file, &step.cdb, step.send.as_deref(), step.length, "Controller information")?;
-        match step.length {
-            16 if !ps_completion_ok(&data) => return Err("The controller refused the information page read.".to_string()),
-            4096 => page = data,
-            _ => {}
-        }
-    }
-    if page.len() != 4096 { return Err("The controller information page is incomplete.".to_string()); }
-    Ok(page)
-}
 #[cfg(windows)]
 fn security_receive(disk_number: u64, protocol: u8, spsp: u16, length: u16) -> Result<Vec<u8>, String> {
     spti_security_in(disk_number, &security_in_cdb(protocol, spsp, length), usize::from(length))
@@ -1772,35 +1824,15 @@ fn smi_read_payload(buffer: &[u8], returned: usize, payload_len: usize) -> Resul
 #[cfg(windows)]
 fn smi_read_page(disk_number: u64, sub_function: u32, payload_len: usize) -> Result<Vec<u8>, String> {
     use std::fs::OpenOptions;
-    use std::os::windows::io::AsRawHandle;
     let mut buffer = smi_read_request(sub_function, payload_len).ok_or_else(|| "Silicon Motion read request is invalid.".to_string())?;
     let file = OpenOptions::new()
         .read(true)
         .access_mode(0xC000_0000)
         .share_mode(3)
-        .open(format!(r"\\.\PhysicalDrive{disk_number}"))
+        .open(disk_path(disk_number))
         .map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "administrator-required".to_string() } else { "Unable to open the selected physical drive.".to_string() })?;
-    let mut returned: u32 = 0;
-    let status = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as *mut std::ffi::c_void,
-            0x002D_D3C0,
-            buffer.as_mut_ptr() as *mut std::ffi::c_void,
-            buffer.len() as u32,
-            buffer.as_mut_ptr() as *mut std::ffi::c_void,
-            buffer.len() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if status == 0 {
-        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if code == 5 || code == 1314 {
-            return Err("administrator-required".to_string());
-        }
-        return Err("Silicon Motion page read failed.".to_string());
-    }
-    smi_read_payload(&buffer, returned as usize, payload_len)
+    let returned = device_control(&file, 0x002D_D3C0, &mut buffer).map_err(|code| if code == 5 || code == 1314 { "administrator-required" } else { "Silicon Motion page read failed." }.to_string())?;
+    smi_read_payload(&buffer, returned, payload_len)
 }
 
 /// nvme-cli options for one Silicon Motion page, taken from the same request Windows sends.
@@ -1818,33 +1850,6 @@ fn linux_smi_options(sub_function: u32, payload_len: usize) -> Result<Vec<String
         format!("--timeout={}", word(0x28)? * 1000),
         "--read".to_string(),
     ])
-}
-
-/// The same two commands `ps_system_steps` sends on Windows, as nvme-cli options. The controller answers the page
-/// read only right after a fixed request that carries 512 zero bytes. The last four bytes of each command block
-/// hold its check value: the PS5018 refuses the pair without it, the PS5027 has answered without it.
-#[cfg(target_os = "linux")]
-fn linux_ps_system_options(checked: bool) -> [Vec<String>; 2] {
-    let list = |items: &[&str], check: &str| items.iter().map(|item| item.to_string()).chain(checked.then(|| format!("--cdw15={check}"))).collect();
-    [
-        list(&["--opcode=0xd0", "--cdw13=0xfaeffe6f", "--data-len=512", "--timeout=8000", "--write", "--input-file=/dev/zero"], "0xd2910000"),
-        list(&["--opcode=0xd2", "--cdw10=1024", "--cdw12=0x80", "--data-len=4096", "--timeout=8000", "--read"], "0x09720000"),
-    ]
-}
-
-/// Another program's command can fall in between, so the pair is tried twice before the form without check values.
-/// A controller SSID was not tested with is asked once, because each refusal goes into the drive's error log.
-#[cfg(target_os = "linux")]
-fn ps_system_page(disk_number: u64, tested: bool) -> Result<Vec<u8>, String> {
-    let mut last = String::new();
-    for &checked in if tested { &[true, true, false][..] } else { &[true] } {
-        let [request, read] = linux_ps_system_options(checked);
-        match linux_nvme_run(disk_number, "admin-passthru", &request).and_then(|_| linux_nvme_read(disk_number, "admin-passthru", &read, 4096)) {
-            Ok(page) => return Ok(page),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
 }
 
 #[cfg(target_os = "linux")]
@@ -1880,35 +1885,15 @@ fn smi_health_payload(buffer: &[u8], returned: usize) -> Result<Vec<u8>, String>
 #[cfg(windows)]
 fn smi_read_health(disk_number: u64) -> Result<Vec<u8>, String> {
     use std::fs::OpenOptions;
-    use std::os::windows::io::AsRawHandle;
     let mut buffer = smi_health_request();
     let file = OpenOptions::new()
         .read(true)
         .access_mode(0)
         .share_mode(3)
-        .open(format!(r"\\.\PhysicalDrive{disk_number}"))
+        .open(disk_path(disk_number))
         .map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "administrator-required".to_string() } else { "Unable to open the selected physical drive.".to_string() })?;
-    let mut returned: u32 = 0;
-    let status = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as *mut std::ffi::c_void,
-            0x002D_1400,
-            buffer.as_mut_ptr() as *mut std::ffi::c_void,
-            buffer.len() as u32,
-            buffer.as_mut_ptr() as *mut std::ffi::c_void,
-            buffer.len() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if status == 0 {
-        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if code == 5 || code == 1314 {
-            return Err("administrator-required".to_string());
-        }
-        return Err("Silicon Motion health log read failed.".to_string());
-    }
-    smi_health_payload(&buffer, returned as usize)
+    let returned = device_control(&file, 0x002D_1400, &mut buffer).map_err(|code| if code == 5 || code == 1314 { "administrator-required" } else { "Silicon Motion health log read failed." }.to_string())?;
+    smi_health_payload(&buffer, returned)
 }
 
 /// nvme-cli options for one log page. The retain flag keeps pending drive events in place.
@@ -1927,7 +1912,8 @@ fn smi_read_health(disk_number: u64) -> Result<Vec<u8>, String> {
 /// Which maker's page read fits a controller. It goes by the maker's PCI ID, whatever brand sells the drive.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PageRead {
-    Phison { tested: bool },
+    /// Never read by itself: a check offers the button.
+    Phison,
     SiliconMotion,
 }
 
@@ -1953,9 +1939,9 @@ fn page_read(bus: &str, pci: &str) -> Option<PageRead> {
         return None;
     }
     match (maker, device) {
-        ("1987", _) => Some(PageRead::Phison { tested: matches!(device, "5018" | "5027") }),
+        ("1987", _) => Some(PageRead::Phison),
         ("126F", _) | ("8086", "F1A5" | "F1A6" | "F1A8") => Some(PageRead::SiliconMotion),
-        _ if REBRANDED_PHISON.contains(&pci.as_str()) => Some(PageRead::Phison { tested: false }),
+        _ if REBRANDED_PHISON.contains(&pci.as_str()) => Some(PageRead::Phison),
         _ if REBRANDED_SILICON_MOTION.contains(&pci.as_str()) => Some(PageRead::SiliconMotion),
         _ => None,
     }
@@ -1967,21 +1953,62 @@ fn page_read_for(identity: &CachedIdentity) -> Option<PageRead> {
     match &identity.inner {
         None => page_read(&identity.bus, &identity.pci_controller),
         Some(inner) => match inner.vendor {
-            0x1987 => Some(PageRead::Phison { tested: false }),
+            0x1987 => Some(PageRead::Phison),
             0x126F => Some(PageRead::SiliconMotion),
             _ => None,
         },
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-fn phison_page(identity: &CachedIdentity, tested: bool) -> Result<Vec<u8>, String> {
-    use drive_routes::bridge::Full;
-    if identity.inner.is_some() {
-        return bridge_read(identity, &[Full::PhisonRequest, Full::PhisonPage]);
+/// The read behind one button of the drive's page, after a check offered it. An error means that nothing was sent.
+fn read_on_press(token: &str, ask: press::Ask) -> Result<Value, String> {
+    let _guard = READ_LOCK.lock().map_err(|_| "Controller read is unavailable.".to_string())?;
+    let identity = {
+        let cache = token_cache().lock().map_err(|_| "Controller read is unavailable.".to_string())?;
+        lookup_token(&cache, token).ok_or_else(|| "Stale or unknown controller selection.".to_string())?
+    };
+    let pressed = press::take(token, ask)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let told = match (page_read_for(&identity), ask) {
+            (Some(PageRead::Phison), press::Ask::Layout) => phison::read_layout(&identity, pressed)?,
+            _ => return Err("SSID has no such read for this drive.".to_string()),
+        };
+        press::remember(&identity.itself(), &told, captured_at_unix_seconds());
+        Ok(told)
     }
-    ps_system_page(identity.disk_number, tested)
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (identity, pressed);
+        Err("SSID has no such read for this system.".to_string())
+    }
 }
+
+fn press_for_window(token: &str, ask: press::Ask) -> Result<Value, String> {
+    match with_rights(ask.name(), token) {
+        #[cfg(target_os = "linux")]
+        Some(answer) => press_of_helper(token, answer),
+        _ => read_on_press(token, ask),
+    }
+}
+
+/// The helper can be gone before the next check, so the window keeps that something went out.
+#[cfg(target_os = "linux")]
+fn press_of_helper(token: &str, answer: Result<Value, String>) -> Result<Value, String> {
+    if let Some(drive) = press::drive_behind(token) {
+        press::heard(&drive, &answer, captured_at_unix_seconds());
+    }
+    answer
+}
+
+#[tauri::command]
+async fn ssid_read_on_press(token: String, read: String) -> Result<Value, String> {
+    let ask = press::Ask::from(&read).ok_or("SSID does not know this read.")?;
+    tauri::async_runtime::spawn_blocking(move || press_for_window(&token, ask))
+        .await
+        .map_err(|_| "Controller read task failed.".to_string())?
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 fn silicon_motion_page(identity: &CachedIdentity, page: u32, length: usize) -> Result<Vec<u8>, String> {
     if identity.inner.is_some() {
@@ -2034,22 +2061,8 @@ fn read_smi_components(identity: &CachedIdentity) -> Value {
     if let Err(e) = revalidate_identity(identity) {
         return unavailable(&e);
     }
-    if let PageRead::Phison { tested } = kind {
-        let page = phison_page(identity, tested);
-        let host_memory = read_identify_page(identity).ok().and_then(|(_, id)| read_u32_le(&id, 272).ok()).map(|units| units / 256);
-        if let Err(e) = revalidate_identity(identity) {
-            return unavailable(&e);
-        }
-        let page = match page {
-            Ok(page) => page,
-            Err(e) => return unavailable(&page_refusal(&e)),
-        };
-        let response = ssid_service::dispatch_value(json!({"op": "ps_system", "page": page, "hostMemoryMB": host_memory, "driveFirmware": identity.firmware}));
-        if response.get("ok") != Some(&json!(true)) {
-            return undecoded_page(&response, &page);
-        }
-        return json!({"status": "live", "readAt": captured_at_unix_seconds(), "components": response,
-            "wear": {"ok": false, "error": "this controller keeps flash IDs, bad blocks and erase counts locked."}});
+    if kind == PageRead::Phison {
+        return phison::in_check(phison::ready(identity));
     }
     let payload = match silicon_motion_page(identity, 0x40, 2048) {
         Ok(payload) => payload,
@@ -3077,7 +3090,11 @@ fn check_controller(token: &str) -> Result<(Value, Vec<u8>), String> {
     steps.at(3);
     let smi_components = {
         #[cfg(any(windows, target_os = "linux"))]
-        { mark_rebranded(read_smi_components(&identity), &identity.pci_controller) }
+        {
+            let read = press::with_earlier(&identity.itself(), mark_rebranded(read_smi_components(&identity), &identity.pci_controller));
+            press::keep(token, &read);
+            read
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         { Value::Null }
     };
@@ -3198,14 +3215,23 @@ fn told_page(value: &Value) -> Result<Vec<u8>, String> {
     page.filter(|page| page.len() == 4096).ok_or_else(|| "The drive's page did not arrive complete.".to_string())
 }
 
+/// The helper's check with what the window knows about earlier presses, also those through a helper that is gone.
+#[cfg(target_os = "linux")]
+fn check_of_helper(token: &str, mut answer: Value) -> Result<(Value, Vec<u8>), String> {
+    let mut result = answer["result"].take();
+    if let Some(drive) = press::drive_behind(token) {
+        result["smiComponents"] = press::with_earlier(&drive, result["smiComponents"].take());
+    }
+    Ok((result, told_page(&answer["page"])?))
+}
+
 #[tauri::command]
 async fn ssid_read_controller(app: tauri::AppHandle, token: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (mut result, payload) = match with_rights("check", &token) {
             #[cfg(target_os = "linux")]
             Some(answer) => {
-                let mut answer = answer?;
-                (answer["result"].take(), told_page(&answer["page"])?)
+                check_of_helper(&token, answer?)?
             }
             _ => check_controller(&token)?,
         };
@@ -4237,10 +4263,15 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(work).await.map_err(|_| "SSID could not finish this.".to_string())?
 }
 
+/// When this copy was built, in seconds since 1970. Two builds can have the same version.
+fn built_at() -> u64 {
+    env!("SSID_BUILT").parse().unwrap_or(0)
+}
+
 #[tauri::command]
 async fn ssid_settings(app: tauri::AppHandle) -> Result<Value, String> {
     let (dir, version) = (data_folder(&app)?, app.package_info().version.to_string());
-    aside(move || Ok(json!({"settings": settings::load(&dir), "folder": dir.to_string_lossy(), "version": version}))).await
+    aside(move || Ok(json!({"settings": settings::load(&dir), "folder": dir.to_string_lossy(), "version": version, "built": built_at()}))).await
 }
 
 #[tauri::command]
@@ -4425,6 +4456,7 @@ fn main() {
             ssid_health_now,
             ssid_ten_seconds,
             ssid_read_controller,
+            ssid_read_on_press,
             ssid_check_progress,
             ssid_capture_controller,
             ssid_capture_inventory,
@@ -4472,6 +4504,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use super::phison::*;
     use super::*;
     use serde_json::json;
 
@@ -4773,7 +4806,7 @@ mod tests {
         let mut moved = enclosure_row();
         moved["linuxDevice"] = json!("sdc");
         assert!(validate_snapshot(&[moved], &identity).is_err(), "another device name is not this drive");
-        assert_eq!(page_read_for(&identity), Some(PageRead::Phison { tested: false }));
+        assert_eq!(page_read_for(&identity), Some(PageRead::Phison));
         assert_eq!(health_logs(&issued, |_| true, |identity| { assert_eq!(identity.disk_number, 4); Ok(page!("rtl9210-health")) }).len(), 1);
 
         let info = parse_identify(&page).unwrap();
@@ -4810,7 +4843,7 @@ mod tests {
         let (_, issued) = prepare_inventory(json!({"disks": [enclosure_row()]}), 3);
         let mut identity = issued.into_values().next().unwrap();
         assert_eq!(page_read_for(&identity), None);
-        for (vendor, read) in [(0x1987u16, Some(PageRead::Phison { tested: false })), (0x126F, Some(PageRead::SiliconMotion)), (0x144D, None), (0x2646, None)] {
+        for (vendor, read) in [(0x1987u16, Some(PageRead::Phison)), (0x126F, Some(PageRead::SiliconMotion)), (0x144D, None), (0x2646, None)] {
             let mut page = page!("rtl9210-identify");
             page[..2].copy_from_slice(&vendor.to_le_bytes());
             identity.inner = Some(InnerDrive::new(&page, String::new()));
@@ -5045,15 +5078,15 @@ mod tests {
 
     #[test]
     fn a_page_read_goes_by_the_controllers_maker_and_never_to_another() {
-        for (pci, tested) in [("1987:5018", true), ("1987:5027", true), ("1987:5012", false), ("1987:5026", false), ("1987:9999", false)] {
-            assert_eq!(page_read("NVMe", pci), Some(PageRead::Phison { tested }), "{pci}");
+        for pci in ["1987:5018", "1987:5027", "1987:5012", "1987:5026", "1987:9999"] {
+            assert_eq!(page_read("NVMe", pci), Some(PageRead::Phison), "{pci}");
         }
         for pci in ["126F:2262", "126f:2263", "126F:9999", "8086:F1A5", "8086:f1a6", "8086:F1A8"] {
             assert_eq!(page_read("NVMe", pci), Some(PageRead::SiliconMotion), "{pci}");
         }
-        assert_eq!(page_read("NVMe", "2646:5013"), Some(PageRead::Phison { tested: false }));
-        assert_eq!(page_read("NVMe", "1bb1:5018"), Some(PageRead::Phison { tested: false }));
-        assert_eq!(page_read("NVMe", "1C44:1100"), Some(PageRead::Phison { tested: false }));
+        assert_eq!(page_read("NVMe", "2646:5013"), Some(PageRead::Phison));
+        assert_eq!(page_read("NVMe", "1bb1:5018"), Some(PageRead::Phison));
+        assert_eq!(page_read("NVMe", "1C44:1100"), Some(PageRead::Phison));
         assert_eq!(page_read("NVMe", "2646:5017"), Some(PageRead::SiliconMotion), "the same brand uses both makers");
         for pci in ["8086:0975", "144D:A80A", "1E4B:1202", "10EC:5765", "15B7:5018", "2646:5018", "2646:5025", "1CC4:5012", "", "1987", "Unknown"] {
             assert_eq!(page_read("NVMe", pci), None, "{pci}");
@@ -5081,7 +5114,7 @@ mod tests {
     #[test]
     fn only_known_security_requests_pass_the_last_check() {
         let known = |cdb: &[u8], send: Option<&[u8]>, length: usize| { let (buf, data_off) = spti_request(cdb, send, length); known_security_request(&buf, data_off) };
-        let steps = ps_system_steps();
+        let steps = ps_steps();
         for step in &steps {
             assert!(known(&step.cdb, step.send.as_deref(), step.length));
         }
@@ -5133,7 +5166,7 @@ mod tests {
 
     #[test]
     fn ps_information_page_steps_match_the_recorded_requests() {
-        let steps = ps_system_steps();
+        let steps = ps_steps();
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(steps.iter().map(|s| hex(&s.cdb)).collect::<Vec<_>>(), [
             "b5fe00c00000000000400000", "b5fe00c10000000002000000", "a2fe00c30000000000100000",
@@ -5157,30 +5190,6 @@ mod tests {
         assert!(!ps_completion_ok(&done[..8]));
     }
 
-    /// Reads the controller page of one real drive once and saves it. Run with SSID_LIVE_UNIQUE_ID and
-    /// SSID_LIVE_SAVE set, and `--ignored`.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "reads a real drive"]
-    fn windows_live_controller_page() {
-        let unique_id = std::env::var("SSID_LIVE_UNIQUE_ID").expect("SSID_LIVE_UNIQUE_ID");
-        let save = std::env::var("SSID_LIVE_SAVE").expect("SSID_LIVE_SAVE");
-        live_inventory_internal().expect("inventory");
-        let identity = {
-            let cache = token_cache().lock().unwrap();
-            let mut hits = cache.values().filter(|identity| identity.private_id == unique_id || identity.private_id.starts_with(&format!("{unique_id} ")));
-            let identity = hits.next().expect("drive with this ID").clone();
-            assert!(hits.next().is_none(), "more than one drive has this ID");
-            identity
-        };
-        assert!(identity.pci_controller.eq_ignore_ascii_case("1987:5018") || identity.pci_controller.eq_ignore_ascii_case("1987:5027"));
-        read_and_revalidate(&identity).expect("identify");
-        let page = ps_system_page(identity.disk_number, true).expect("page");
-        std::fs::write(save, &page).expect("save");
-        revalidate_identity(&identity).expect("same drive after the read");
-        println!("{}", serde_json::to_string_pretty(&ssid_service::dispatch_value(json!({"op": "ps_system", "page": page}))).unwrap());
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_reads_send_the_same_command_words_as_windows() {
@@ -5190,12 +5199,12 @@ mod tests {
         for (sub_function, length) in [(0x40, 4096), (0x52, 4096), (0x53, 4096), (0x5B, 4096), (0x58, 4096)] {
             assert!(linux_smi_options(sub_function, length).is_err(), "{sub_function:#x}");
         }
-        let [request, read] = linux_ps_system_options(false);
-        assert_eq!(request, ["--opcode=0xd0", "--cdw13=0xfaeffe6f", "--data-len=512", "--timeout=8000", "--write", "--input-file=/dev/zero"]);
-        assert_eq!(read, ["--opcode=0xd2", "--cdw10=1024", "--cdw12=0x80", "--data-len=4096", "--timeout=8000", "--read"]);
+        let [request, read] = linux_ps_options();
+        assert_eq!(request, ["--opcode=0xd0", "--cdw13=0xfaeffe6f", "--data-len=512", "--timeout=8000", "--write", "--input-file=/dev/zero", "--cdw15=0xd2910000"]);
+        assert_eq!(read, ["--opcode=0xd2", "--cdw10=1024", "--cdw12=0x80", "--data-len=4096", "--timeout=8000", "--read", "--cdw15=0x09720000"]);
         // Every number is a field of the command blocks Windows sends, so the two can never drift apart.
-        let steps = ps_system_steps();
-        for (options, step) in linux_ps_system_options(true).iter().zip([&steps[0], &steps[3]]) {
+        let steps = ps_steps();
+        for (options, step) in linux_ps_options().iter().zip([&steps[0], &steps[3]]) {
             let block = step.send.as_ref().unwrap();
             let given = |name: &str| options.iter().find_map(|item| item.strip_prefix(&format!("--{name}="))).map_or(0, |text| {
                 text.strip_prefix("0x").map_or_else(|| text.parse().unwrap(), |hex| u32::from_str_radix(hex, 16).unwrap())
@@ -5224,10 +5233,69 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_read_errors_separate_access_from_drive_failures() {
-        assert_eq!(linux_nvme_error("sudo: a password is required\n"), LINUX_NVME_ACCESS);
+        for text in ["a password is required", "a terminal is required to read the password", "/usr/sbin/nvme: command not found", "the \"no new privileges\" flag is set"] {
+            assert_eq!(linux_nvme_error(&format!("sudo: unable to resolve host box\nsudo: {text}\n")), LINUX_NVME_ACCESS, "{text}");
+        }
+        assert_eq!(linux_nvme_error("Sorry, user somebody is not allowed to execute '/usr/sbin/nvme' as root on box.\n"), LINUX_NVME_ACCESS);
+        // A warning alone does not say that the tool never ran.
+        assert_eq!(linux_nvme_error("sudo: unable to resolve host box\n"), "NVMe controller read failed (sudo: unable to resolve host box).");
+        assert_eq!(linux_nvme_error("sudo: unable to resolve host box\npassthru: Connection timed out\n"), "NVMe controller read failed (passthru: Connection timed out).");
         assert_eq!(linux_nvme_error("/dev/nvme0: Permission denied\n"), LINUX_NVME_ACCESS);
         assert_eq!(linux_nvme_error("NVMe status: Invalid Command Opcode(0x1)\n"), "NVMe controller read failed (NVMe status: Invalid Command Opcode(0x1)).");
         assert_eq!(linux_nvme_error(""), "NVMe controller read failed.");
+    }
+
+    #[test]
+    fn a_page_read_stops_at_the_first_step_that_fails() {
+        {
+            let run = |fail: usize, done: [u8; 2], length: usize| {
+                let mut sent = 0;
+                let read = ps_run(|step| {
+                    sent += 1;
+                    if sent == fail { return Err("Timed out.".to_string()); }
+                    let mut end = vec![0u8; 16];
+                    if sent == 3 { end[14..].copy_from_slice(&done); }
+                    Ok(match step.length { 16 => end, 4096 => vec![7; length], _ => Vec::new() })
+                });
+                (sent, read)
+            };
+            assert_eq!(run(0, [0, 0], 4096), (6, Ok(vec![7; 4096])));
+            for fail in 1..=6 {
+                assert_eq!(run(fail, [0, 0], 4096), (fail, Err("Timed out.".to_string())));
+            }
+            let (sent, refused) = run(0, [0x84, 0x0F], 4096);
+            assert!(sent == 3 && refused.unwrap_err().contains("refused the"), "a refused request is not followed by the read");
+            assert!(run(0, [0, 0], 512).1.unwrap_err().contains("incomplete"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pair_is_sent_once() {
+        let run = |fail: usize, length: usize| {
+            let mut sent = Vec::new();
+            let read = ps_pair(linux_ps_options(), |options| { sent.push(options[0].clone()); if sent.len() == fail { Err("Timed out.".to_string()) } else { Ok(vec![7; length]) } });
+            (sent, read)
+        };
+        assert_eq!(run(0, 4096), (vec!["--opcode=0xd0".to_string(), "--opcode=0xd2".to_string()], Ok(vec![7; 4096])));
+        assert_eq!(run(1, 4096), (vec!["--opcode=0xd0".to_string()], Err("Timed out.".to_string())));
+        assert_eq!(run(2, 4096).0.len(), 2);
+        assert!(run(0, 512).1.is_err());
+    }
+
+    #[test]
+    fn a_controller_with_another_serial_number_is_another_drive() {
+        let mut identity = CachedIdentity { disk_number: 1, model: String::new(), firmware: String::new(), pci_controller: String::new(), bus: "NVMe".into(), size_bytes: 1, drive_letters: vec![], private_id: String::new(), inner: None, seal: None };
+        let mut page = vec![0u8; 4096];
+        page[4..24].copy_from_slice(b"MADE UP-0001        ");
+        let info = parse_identify(&page).expect("page");
+        for (listed, same) in [("MADE UP-0001", true), ("MADE_UP-0001", true), ("eui.0000000000000001 MADE_UP-0001", true), ("nvme.1987-0001-0001-00000001 MADE UP-0001", true), ("Example_Drive_MADE_UP-0001", true),
+            ("eui.0000000000000001 ", true), ("", true), ("MADE UP-0002", false), ("eui.0000000000000001 MADE UP-0002", false)] {
+            identity.private_id = listed.into();
+            assert_eq!(confirm_serial(&info, &identity).is_ok(), same, "{listed:?}");
+        }
+        page[4..24].fill(b' ');
+        assert!(confirm_serial(&parse_identify(&page).expect("page"), &identity).is_err(), "a controller that names no serial number");
     }
 
     /// Every listed disk gets a seal, and the seal confirms it. Windows is asked, no drive is.

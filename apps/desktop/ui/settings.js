@@ -13,7 +13,7 @@ const Settings = (() => {
   const DEFAULTS = { theme: "dark", colorSet: "gold", tone: "graphite", glass: "clear", textSize: "normal", degrees: "C", motion: "system", tips: true, shot: "window", autoCheck: false, tempChart: true, adminStart: "ask", shapes: {}, cellServer: "", cellModel: "", cellPort: 0, cellShare: true, cellSave: true, cellSteps: true,
     cellFolder: "", cellProgram: "", cellContext: 16384, cellCache: "q8_0", cellGpu: "auto", cellLayers: 0, cellProvider: "openai", cellCloud: {}, cellUrl: "" };
   const invoke = (command, args) => window.__TAURI__ ? window.__TAURI__.core.invoke(command, args) : Promise.reject(new Error("SSID is not running."));
-  let values = { ...DEFAULTS }, about = { folder: "", version: "" };
+  let values = { ...DEFAULTS }, about = { folder: "", version: "", built: 0 };
   const listeners = [];
   const get = (key) => values[key];
   const tell = (keys) => listeners.forEach((listen) => listen(keys));
@@ -30,7 +30,7 @@ const Settings = (() => {
     return saving;
   }
   const ready = invoke("ssid_settings").then((saved) => {
-    about = { folder: saved.folder || "", version: saved.version || "" };
+    about = { folder: saved.folder || "", version: saved.version || "", built: Number(saved.built) || 0 };
     const file = saved.settings || {}, moved = {};
     // Choices made before the settings file existed are moved into it once.
     try {
@@ -158,6 +158,8 @@ const Settings = (() => {
     button.addEventListener("click", () => run(button));
     return button;
   }
+  /* The same words as in the release notes, in one time for everybody. */
+  const builtText = (seconds) => new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
   /* A button that changes or removes something asks once more in place. */
   function twice(label, sure, run) {
     let armed = 0;
@@ -203,6 +205,7 @@ const Settings = (() => {
       const reset = twice("Reset", "Reset everything?", () => { set(Object.fromEntries(Object.keys(DEFAULTS).map((key) => [key, null]))); draw(); });
       return [
         row("SSID", "Reads what SSDs say about themselves.", el("span", "set-value", about.version ? "Version " + about.version : "")),
+        ...(about.built ? [row("Built", "Tells two copies with the same version apart.", el("span", "set-value", builtText(about.built)))] : []),
         row("Data folder", about.folder || "Not known", action("Open folder", () => invoke("ssid_data_folder").catch(() => note("The folder could not be opened.")))),
         row("Keyboard", "Screenshot, settings and Cell.", el("span", "set-value", "Ctrl+Shift+S, Ctrl+Comma, Ctrl+K")),
         row("All settings", "Puts every setting back to how it started. Chats and captures stay.", reset),

@@ -1,6 +1,6 @@
 //! Reads that need root on Linux. The window stays with the person who opened it. A second copy of this program, started
 //! through the system's own password window (pkexec), does whole operations for it and nothing else: list the drives, read
-//! their health, check one, and read one Identify page. It takes one JSON line for each on its input, answers on its output,
+//! their health, check one, and read one Identify page or one flash layout. It takes one JSON line for each on its input, answers on its output,
 //! opens no window, writes no file, and ends when its input closes, which also happens when SSID ends in any way.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -70,14 +70,22 @@ pub fn run() -> i32 {
     if unsafe { libc::geteuid() } != 0 {
         return 1;
     }
-    serve(std::io::stdin().lock(), std::io::stdout(), crate::check_step, |what, token| match what {
-        "list" => crate::live_inventory_internal(),
+    serve(std::io::stdin().lock(), std::io::stdout(), crate::check_step, answer);
+    0
+}
+
+/// Everything the helper does. The window asks for one of these by name.
+pub fn answer(what: &str, token: &str) -> Result<Value, String> {
+    match what {
+        "list" => crate::list_with_drives(),
         "health" => Ok(crate::health_now()),
         "check" => crate::check_controller(token).map(|(result, page)| json!({"result": result, "page": page})),
         "page" => crate::captured_page(token),
-        _ => Err("The helper does not know this request.".to_string()),
-    });
-    0
+        what => match crate::press::Ask::from(what) {
+            Some(ask) => crate::read_on_press(token, ask),
+            None => Err("The helper does not know this request.".to_string()),
+        },
+    }
 }
 
 struct Helper {
@@ -110,6 +118,12 @@ fn exchange(input: &mut impl Write, output: &mut impl BufRead, what: &str, token
     }
 }
 
+/// The helper can have ended after the command of a press was already on its way.
+pub fn lost(what: &str) -> String {
+    let sent = if crate::press::Ask::from(what).is_some() { format!(" {}", crate::press::SENT) } else { String::new() };
+    format!("SSID lost its administrator access. Allow it again to go on.{sent}")
+}
+
 /// Asks the helper. None when there is none, so the caller reads with this account's own rights.
 pub fn ask(what: &str, token: &str) -> Option<Result<Value, String>> {
     let mut helper = helper();
@@ -124,7 +138,7 @@ pub fn ask(what: &str, token: &str) -> Option<Result<Value, String>> {
             drop((input, output));
             let _ = child.wait();
         }
-        return Some(Err("SSID lost its administrator access. Allow it again to go on.".to_string()));
+        return Some(Err(lost(what)));
     }
     answer
 }
@@ -193,6 +207,13 @@ fn start_from(program: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_that_is_lost_during_a_press_may_have_sent_the_command() {
+        for (what, sent) in [("layout", true), ("check", false), ("list", false), ("health", false), ("page", false)] {
+            assert_eq!(lost(what).ends_with(crate::press::SENT), sent, "{what}");
+        }
+    }
     use std::sync::atomic::AtomicU64;
 
     #[test]

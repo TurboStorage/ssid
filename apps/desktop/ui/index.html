@@ -375,6 +375,44 @@
         return row;
       }
 
+      /* The button for the read that SSID never starts by itself, and the line beside it: what goes out, and what is not known about it. */
+      const clockTime = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      /* What to do first when the computer runs from this drive, or can: Linux does not say what is mounted from a pool. */
+      function saveFirst(disk) {
+        const same = (other) => other === disk || !!disk.linuxDevice && /^nvme\d+/.exec(other.linuxDevice || "")?.[0] === /^nvme\d+/.exec(disk.linuxDevice)?.[0];
+        const runs = [disk, ...(state.liveDisks || []).filter((other) => /^nvme/.test(disk.linuxDevice || "") && same(other))].some((other) => other.boot || other.system);
+        return runs || disk.pools?.length ? " This computer " + (runs ? "runs" : "may run") + " from this drive, so save your work first: the PC may freeze." : "";
+      }
+      function pressLine(disk, live) {
+        const line = uiNode("span", "id-line"), button = uiNode("button", "", "Read the flash layout");
+        button.type = "button";
+        button.addEventListener("click", () => readOnPress(disk, live));
+        line.append(button, uiNode("span", "", "SSID first sends the drive a request whose effect is not known, then reads one page."
+          + (live.askedAt ? " It was already sent at " + clockTime(live.askedAt) + ", and the drive may have received it." : "")
+          + saveFirst(disk)));
+        return line;
+      }
+      /* One press of the button. Only this sends the request. */
+      async function readOnPress(disk, live) {
+        if (state.checks.has(disk.controllerToken)) return void showError("SSID is checking this drive. Press the button again when that is done.");
+        live.press = { reading: true };
+        state.readingChanged?.(live);
+        try {
+          const told = await window.__TAURI__.core.invoke("ssid_read_on_press", { token: disk.controllerToken, read: "layout" });
+          // The whole layout, or a page SSID does not know, takes the place of the offer.
+          if (told.status) {
+            keepUnknownPage(disk.controllerToken, told);
+            delete live.reason;
+            delete live.press;
+            Object.assign(live, told);
+          } else live.press = { error: told.error };
+        } catch (error) {
+          live.press = { error: "The flash layout was not read. " + String(error?.message || error) };
+        }
+        if (live.press) live.reason = live.press.error;
+        state.readingChanged?.(live);
+      }
+
       /* The drive outline with its specs in the parts, and the blocks of the chosen flash die below it. */
       function hardwareView(data, source) {
         const root = uiNode("section", "hardware-view");
@@ -414,6 +452,7 @@
         if (shape.kind === "m2") facts.append(DriveDetail.describe(uiNode("span", "", "Typical board"), "Typical board"));
         if (data.nandPart) fact("Part", data.nandPart);
         if (data.nandFamily) fact("Family", data.nandFamily);
+        if (data.press) facts.append(data.press);
         if (data.interleave) fact("Interleave", fmt(data.interleave) + "-way");
         if (data.planes) fact(data.planeBits ? "Addressable planes" : "Planes per die", fmt(data.planes));
         if (data.onfiCycles && data.peLimit) fact("Maker's rating", fmt(Number(data.onfiCycles)) + " erases");
@@ -463,7 +502,7 @@
           link: linkText(disk), linkNote: disk.cable?.kind === "USB" ? disk.cable.name : disk.cable ? insideLink(disk) : linkCanDoMore(disk) ? "can do " + disk.maxLinkSpeed + ".0" : "" };
         if (!result) {
           return hardwareView(isLiveNvmeSelection(disk)
-            ? { ...base, unread: true, message: "The controller has not been read yet", detail: "Check SSD reads the controller, memory and flash layout where the drive allows it." }
+            ? { ...base, unread: true, message: "The controller has not been read yet", detail: "Check SSD reads health and settings, and the flash layout where SSID can ask for it as plain data." }
             : { ...base, ...noController(disk) }, "");
         }
         const live = result.smiComponents, saved = result.savedComponents;
@@ -474,9 +513,15 @@
             nandManufacturer: first.maker || st.nandMaker, nandFamily: st.nandFamily, cellType: st.cellType, peLimit: st.cycleLimit, blocksPerCe: st.blocksPerCe, pagesPerBlock: st.pagesPerBlock,
             flashMTs: st.flashMTs, flashClockMhz: Number(st.flashMHz) || null,
             dramType: noDram ? "None" : st.dramType, dramNote: hostMemoryWord(disk, result), dramSizeMb: Number(st.dramSizeMB) || null, dramClockMhz: Number(st.dramMHz) || null,
-            message: "The controller did not report its flash layout" }, (c.experimental ? "Experimental: SSID has had too little testing on this controller, so its values can still be wrong. " : "") + "Read from the controller" + (result.readAt ? " at " + result.readAt : ""));
+            message: "The controller did not report its flash layout" }, (c.experimental ? "Experimental: SSID has had too little testing on this controller, so its values can still be wrong. " : "") + "Read from the controller" + (live.readAt ? " at " + clockTime(live.readAt) : result.readAt ? " at " + result.readAt : ""));
         }
-        if (saved && typeof saved === "object") return hardwareView({ ...base, ...saved, flashMTs: saved.flashReadMtS }, "Matched capture, " + (saved.capturedAt || "date unknown"));
+        const waits = live?.status === "offer", press = !waits || !disk.controllerToken || live.press?.error ? null : live.press?.reading ? uiNode("span", "id-line", "Reading the flash layout") : pressLine(disk, live);
+        if (saved && typeof saved === "object") return hardwareView({ ...base, ...saved, press: live?.press?.error ? uiNode("span", "id-line", live.press.error) : press, flashMTs: saved.flashReadMtS }, "Matched capture, " + (saved.capturedAt || "date unknown"));
+        if (waits) {
+          const failed = live.press?.error;
+          return hardwareView({ ...base, press, unread: !failed, message: failed ? "The flash layout was not read" : "A check does not ask for this drive's flash layout",
+            detail: failed ? failed.replace(/^The flash layout was not read\. /, "") : "Health and encryption were read and are shown below." }, "");
+        }
         const told = live && live.reason, reason = /^This account may not read/.test(told || "") ? "administrator-required" : told;
         if (live && live.status === "unknown-page") {
           const view = hardwareView({ ...base, controller: live.controller || base.controller, controllerFirmware: live.firmware, message: "SSID read the page but does not know this controller yet",
@@ -535,6 +580,10 @@
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
       const CHECK_STEPS = ["Reading the controller", "Checking encryption", "Reading the memory and flash layout", "Reading the health logs", "Checking what the system knows"];
+      /* The raw page can name the drive's serial number, so it stays out of reports and out of Cell's sight. */
+      function keepUnknownPage(token, read) {
+        if (read?.page) { unknownPages.set(token, read.page); delete read.page; }
+      }
       /* One check per drive at a time. Leaving the page and coming back joins the check already running. */
       function startCheck(disk) {
         const token = disk.controllerToken;
@@ -543,8 +592,7 @@
           check.done = callReadController(token).then((result) => {
             checkOk(result, "Controller read failed.");
             result.readAt = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-            // The raw page can name the drive's serial number, so it stays out of reports and out of Cell's sight.
-            if (result.smiComponents?.page) { unknownPages.set(token, result.smiComponents.page); delete result.smiComponents.page; }
+            keepUnknownPage(token, result.smiComponents);
             if (state.liveDisks.includes(disk)) { state.readings.set(token, result); takeLog(disk, result.nvmeLogs?.smart); DriveSanitize.take(tempKey(disk), result.nvmeDetail?.sanitize); }
             return result;
           }).finally(() => {
@@ -637,7 +685,7 @@
         all.disabled = !!state.checkingAll;
         all.classList.toggle("busy", !!state.checkingAll);
         all.dataset.tipTitle = "Check all drives";
-        all.dataset.tipText = "Reads the controller, memory, flash and health of every NVMe drive, one after the other, the one this computer runs from included. SSID has no function that writes or erases your data, but save your work first.";
+        all.dataset.tipText = "Checks every NVMe drive, one after the other, the one this computer runs from included. A check asks a drive only for data. A read with an unknown effect waits for its own button. Save your work first.";
         all.addEventListener("click", () => void checkAllDrives());
         if (checkable.length) top.append(all);
         const tiles = uiNode("div", "tiles home-tiles ui-readouts");
@@ -793,7 +841,7 @@
           if (!bad.length && sure && erasingNames(disks)) item("", "Erasing", erasingNames(disks));
           if (!bad.length && sure && oldNames(disks)) item("off", "Old values", oldNames(disks));
           if (!bad.length && sure && unreadNames(disks)) item("off", "Not read", unreadNames(disks));
-          item("", "Flash read", state.checks.size ? "running" : [...state.readings.values()].filter((result) => result.smiComponents?.reason !== "administrator-required").length + " of " + disks.filter((disk) => disk.controllerToken).length);
+          item("", "Flash read", state.checks.size ? "running" : [...state.readings.values()].filter((result) => result.smiComponents?.reason !== "administrator-required" && result.smiComponents?.status !== "offer").length + " of " + disks.filter((disk) => disk.controllerToken).length);
           const when = new Date(state.liveObservedAt);
           if (state.liveObservedAt && !Number.isNaN(when.getTime())) item("", "List read", when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
         }
@@ -871,8 +919,8 @@
       }
       function clearDetails(msg) {
         const box = $("live-details"), button = (words, name, className, run) => { const node = uiNode("button", className); node.type = "button"; node.append(glyph(name), words); node.addEventListener("click", run); return node; };
-        if (msg === "Reading your drives…") return void box.replaceChildren(pageState("Reading your drives", "Names, sizes and health come first. SSID has no function that writes or erases your data.", true));
-        if (msg !== "No disk selected.") return void box.replaceChildren(pageState(msg, "Nothing on the drive was changed."));
+        if (msg === "Reading your drives…") return void box.replaceChildren(pageState("Reading your drives", "Names, sizes and health come first.", true));
+        if (msg !== "No disk selected.") return void box.replaceChildren(pageState(msg));
         box.replaceChildren(pageState(state.liveDisks.length ? "No drive selected" : "No drives to show", state.liveDisks.length ? "Choose a drive above, or open a saved report." : "The system did not list any drives that SSID can read. A drive in a USB case may need to be plugged in again.", false,
           ...(state.liveDisks.length ? [] : [button("Look again", "refresh-cw", "primary", () => void loadLiveInventory())]), button("Open a saved report", "folder-open", "", () => $("component-file").click())));
       }
@@ -3406,7 +3454,7 @@
             button.id = "read-controller";
             button.textContent = "Check SSD";
             button.dataset.tipTitle = "Check SSD";
-            button.dataset.tipText = "Reads the controller, memory, flash and health. SSID has no function that writes or erases your data.";
+            button.dataset.tipText = "Reads the controller, health and settings, and the flash where SSID can ask for it as plain data. A read with an unknown effect waits for its own button.";
             actions.append(button);
             const readout = document.createElement("div");
             readout.id = "controller-readout";
@@ -3430,6 +3478,7 @@
               // The check brings the drive's own limits and a newer log, so every place that names its health is told.
               tellHealth();
               renderLiveDevices();
+              state.readingChanged = (live) => { if (box.contains(readout) && result.smiComponents === live) showReading(result); };
               const media = result.hardwareEncryption?.mediaEncryption;
               const value = protectedDetails.querySelector("[data-media-state]");
               if (value) value.textContent = typeof media === "boolean"
@@ -3441,7 +3490,7 @@
             const outcome = uiNode("span", "check-result");
             outcome.setAttribute("role", "status");
             button.before(outcome);
-            if ((disk.boot || disk.system) && !state.readings.has(token)) outcome.textContent = "This computer runs from this drive. SSID has no function that writes or erases your data, but save your work first.";
+            if ((disk.boot || disk.system) && !state.readings.has(token)) outcome.textContent = "This computer runs from this drive. A check asks it only for data, but save your work first.";
             const checked = (result) => {
               outcome.textContent = "Checked at " + result.readAt;
               button.textContent = "Check again";
@@ -3470,7 +3519,7 @@
               } catch (e) {
                 if (gen !== generation || state.liveSelectedIndex !== selectedIndex) return;
                 showHardware(latest);
-                readout.replaceChildren(uiNode("p", "", "The controller read failed. Nothing on the drive was changed."));
+                readout.replaceChildren(uiNode("p", "", "The check did not finish. It asked the drive only for data."));
                 showError(String(e));
                 void lookAtAccess();
                 button.textContent = "Try again";

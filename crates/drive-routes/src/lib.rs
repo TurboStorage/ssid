@@ -10,6 +10,8 @@ pub mod cable;
 pub mod frames;
 pub mod pages;
 pub mod stack;
+#[cfg(feature = "tape")]
+pub mod tape;
 
 #[cfg(target_os = "linux")]
 mod linux;

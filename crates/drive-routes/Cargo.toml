@@ -6,6 +6,10 @@ license = "MIT"
 description = "Drive queries through whichever storage driver serves the drive"
 publish = false
 
+[features]
+# Tests only: a made-up drive in place of the system.
+tape = []
+
 [lib]
 path = "src/lib.rs"
 

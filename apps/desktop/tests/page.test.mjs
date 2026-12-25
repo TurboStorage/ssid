@@ -12,3 +12,17 @@ test("every script of the page can be read by a browser", () => {
   for (const text of inline) assert.doesNotThrow(() => new Script(text));
   for (const name of readdirSync(ui).filter((name) => name.endsWith(".js"))) assert.doesNotThrow(() => new Script(readFileSync(new URL(name, ui), "utf8")), name);
 });
+
+test("only a press of its own button starts a read with an unknown effect", () => {
+  const page = readFileSync(new URL("index.html", ui), "utf8"), rest = readdirSync(ui).filter((name) => name.endsWith(".js")).map((name) => readFileSync(new URL(name, ui), "utf8")).join("\n");
+  const count = (text, words) => text.split(words).length - 1;
+  assert.equal(count(page, "ssid_read_on_press"), 1);
+  assert.equal(count(rest, "ssid_read_on_press") + count(rest, "readOnPress"), 0);
+  // The function itself, and the one button that calls it. Nothing else does.
+  assert.equal(count(page, "readOnPress"), 2);
+  assert.equal(count(page, 'button.addEventListener("click", () => readOnPress(disk, live))'), 1);
+  assert.equal(count(page, "pressLine"), 2);
+  // No script looks the button up to press it by itself.
+  assert.doesNotMatch(page + rest, /(querySelector|closest|matches)[^;\n]*id-line/);
+  assert.equal(count(rest, "id-line") + count(rest, "Read the flash "), 0);
+});

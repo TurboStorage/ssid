@@ -549,7 +549,7 @@ const DriveDetail = (() => {
         ...(c.hostThermal ? [["Range it accepts", c.hostThermalMinC + " to " + c.hostThermalMaxC + " °C"]] : []), ...(h ? [["Light slowdowns", whole(h.lightThrottles) + (h.lightThrottles ? ", " + whole(h.lightThrottleSeconds) + " s" : "")], ["Heavy slowdowns", whole(h.heavyThrottles) + (h.heavyThrottles ? ", " + whole(h.heavyThrottleSeconds) + " s" : "")]] : [])]);
       const erase = add("Built-in erase", "security", "sec", [["Sanitize, new key", c.sanitizeCrypto ? "Supported" : "Not supported"], ["Sanitize, erase blocks", c.sanitizeBlock ? "Supported" : "Not supported"], ["Sanitize, overwrite", c.sanitizeOverwrite ? "Supported" : "Not supported"], ["Format command", c.adminCommands[1].on ? "Supported" : "Not supported"], ["Format with a new key", c.formatCrypto ? "Supported" : "Not supported"],
         ...(detail.sanitize ? [["Last sanitize", detail.sanitize.status], ...(/^Finished/.test(detail.sanitize.status) ? [["Written to since then", detail.sanitize.nothingWrittenSince ? "Nothing" : "New data"]] : []), ["Time to erase blocks", detail.sanitize.blockSeconds == null ? "Not reported" : time(detail.sanitize.blockSeconds * 1e6)], ["Time to overwrite", detail.sanitize.overwriteSeconds == null ? "Not reported" : time(detail.sanitize.overwriteSeconds * 1e6)]] : [])]);
-      erase.append(el("p", "muted", "What the drive offers. SSID has no function that erases."));
+      erase.append(el("p", "muted", "What the drive offers. SSID itself has no erase button."));
     }
     if (detail.features?.length) add("Settings now", "controller", "ctrl", detail.features.map((f) => [f.name, f.value]));
     if (n) {

@@ -30,6 +30,20 @@ struct Admin {
     result: u32,
 }
 
+#[cfg(test)]
+impl Admin {
+    /// The command block the drive gets. The kernel puts its own address and length into it.
+    fn entry(&self) -> [u8; 64] {
+        let mut entry = [0u8; 64];
+        entry[0] = self.opcode;
+        entry[4..8].copy_from_slice(&self.nsid.to_le_bytes());
+        for (at, word) in [self.cdw10, self.cdw11, self.cdw12, self.cdw13, self.cdw14, self.cdw15].into_iter().enumerate() {
+            entry[40 + at * 4..44 + at * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        entry
+    }
+}
+
 #[repr(C, align(4096))]
 #[derive(Clone)]
 struct Page([u8; PAGE]);
@@ -98,8 +112,8 @@ fn words(command: &str, options: &[String]) -> Result<Admin, Refusal> {
             // The same opcode with other words could be something else than a read, so the words are fixed too.
             let known = match admin.opcode {
                 0xC2 => [(0x40, 2048), (0x41, 4096), (0x48, 4096), (0x59, 32768), (0x141, 4096)].iter().any(|(page, length)| admin.length == *length && sent == [length / 4, 0, *page, u32::from(*page == 0x40), 0, 0]),
-                0xD0 => admin.length == 512 && [0, 0xD291_0000].iter().any(|sum| sent == [0, 0, 0, 0xFAEF_FE6F, 0, *sum]),
-                _ => admin.length == 4096 && [0, 0x0972_0000].iter().any(|sum| sent == [1024, 0, 0x80, 0, 0, *sum]),
+                0xD0 => admin.length == 512 && sent == [0, 0, 0, 0xFAEF_FE6F, 0, 0xD291_0000],
+                _ => admin.length == 4096 && sent == [1024, 0, 0x80, 0, 0, 0x0972_0000],
             };
             if !known || admin.nsid != 0 {
                 return Err(Refusal::NotARead);
@@ -120,6 +134,10 @@ pub fn check(command: &str, options: &[String]) -> Result<(), Refusal> {
 pub fn read(controller: &File, command: &str, options: &[String]) -> Result<(u32, Vec<u8>), Refusal> {
     let mut admin = words(command, options)?;
     let length = admin.length as usize;
+    #[cfg(test)]
+    if let Some(answer) = drive_routes::tape::admin(admin.entry()) {
+        return answer.map(|(number, mut data)| { data.resize(length, 0); (number, data) }).map_err(|(kind, code)| Refusal::Drive(kind, code));
+    }
     let mut pages = vec![Page([0; PAGE]); length.div_ceil(PAGE)];
     if length > 0 {
         admin.address = pages.as_mut_ptr() as u64;
@@ -136,9 +154,25 @@ pub fn read(controller: &File, command: &str, options: &[String]) -> Result<(u32
     }
 }
 
+/// What nvme-cli would send and print for the made-up drive. None without one.
+#[cfg(test)]
+pub fn cli_on_tape(command: &str, options: &[String]) -> Option<Result<Vec<u8>, Refusal>> {
+    let raw = options.iter().any(|option| option == "--raw-binary");
+    let options: Vec<String> = options.iter().filter(|option| *option != "--raw-binary").cloned().collect();
+    let admin = match words(command, &options) {
+        Ok(admin) => admin,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    Some(drive_routes::tape::admin(admin.entry())?.map(|(number, mut data)| {
+        data.resize(admin.length as usize, 0);
+        if command == "get-feature" && !raw { format!("get-feature, Current value:{number:#x}").into_bytes() } else { data }
+    }).map_err(|(kind, code)| Refusal::Drive(kind, code)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phison::{linux_ps_options, ps_steps};
 
     fn options(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
@@ -186,8 +220,8 @@ mod tests {
             assert_eq!((u32::from(admin.opcode), admin.nsid, admin.cdw10, admin.cdw11, admin.cdw12, admin.cdw13, admin.cdw14, admin.cdw15), (at(0x50), at(0x54), at(0x78), at(0x7C), at(0x80), at(0x84), at(0x88), at(0x8C)));
             assert_eq!((admin.length as usize, admin.timeout_ms), (length, 10_000));
         }
-        let steps = crate::ps_system_steps();
-        for (options, (step, length)) in crate::linux_ps_system_options(true).iter().zip([(&steps[0], 512), (&steps[3], 4096)]) {
+        let steps = ps_steps();
+        for (options, (step, length)) in linux_ps_options().iter().zip([(&steps[0], 512), (&steps[3], 4096)]) {
             let (admin, block) = (words("admin-passthru", options).unwrap(), step.send.as_ref().unwrap());
             let at = |offset: usize| crate::read_u32_le(block, offset).unwrap();
             assert_eq!((admin.opcode, admin.cdw10, admin.cdw11, admin.cdw12, admin.cdw13, admin.cdw14, admin.cdw15), (block[0], at(40), at(44), at(48), at(52), at(56), at(60)));

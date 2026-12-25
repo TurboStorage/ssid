@@ -100,6 +100,11 @@ fn scsi(driver: &Driver, file: &File, commands: &[frames::Scsi]) -> Result<Vec<V
     }
     let mut answers = Vec::new();
     for command in commands {
+        #[cfg(feature = "tape")]
+        if let Some(answer) = crate::tape::scsi(&command.cdb, command.out.as_deref(), command.length) {
+            answers.push(answer.map_err(|sense| if frames::unknown_command(&sense) { Failure::UnknownCommand } else { Failure::Refused })?);
+            continue;
+        }
         let (direction, mut buffer) = match &command.out {
             Some(out) => (-2, out.clone()),
             None if command.length == 0 => (-1, Vec::new()),
@@ -249,6 +254,10 @@ impl Transport for Send<'_> {
             Route::LinuxNvme => {
                 let file = File::open(&self.0.controller).map_err(|error| if error.kind() == std::io::ErrorKind::PermissionDenied { Failure::Denied } else { Failure::Refused })?;
                 let entry = command.submission();
+                #[cfg(feature = "tape")]
+                if let Some(answer) = crate::tape::admin(entry) {
+                    return answer.map(|(dw0, mut data)| { data.resize(command.length(), 0); Reply { data, dw0 } }).map_err(|(kind, code)| Failure::Drive { kind, code });
+                }
                 let word = |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
                 let mut data = vec![0u8; command.length()];
                 let mut admin = Admin { opcode: entry[0], nsid: word(4), address: data.as_mut_ptr() as u64, length: data.len() as u32, cdw10: word(40), timeout_ms: 10_000, ..Default::default() };
@@ -314,6 +323,11 @@ impl Drive {
     }
 
     fn open_in(path: &str, sys: &Path) -> Result<Self, Refusal> {
+        #[cfg(feature = "tape")]
+        if let Some((listed, driver)) = crate::tape::about() {
+            let nothing = PathBuf::from("/dev/null");
+            return Ok(Self { path: nothing.clone(), controller: nothing, listed, driver, cable: None, found: OnceCell::new(), bridge: Bridge::default() });
+        }
         let name = path.strip_prefix("/dev/").filter(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric())).ok_or(Refusal::NoDisk)?;
         let mut device = std::fs::canonicalize(sys.join("block").join(name).join("device")).map_err(|_| Refusal::NoDisk)?;
         let nvme = name.starts_with("nvme");
@@ -393,6 +407,10 @@ impl Drive {
     fn block(&self) -> Result<File, Failure> {
         let file = File::open(&self.path).map_err(|error| if error.kind() == std::io::ErrorKind::PermissionDenied { Failure::Denied } else { Failure::Refused })?;
         // Checked with the disk open: another adapter in its place never gets what was meant for this one.
+        #[cfg(feature = "tape")]
+        if crate::tape::running() {
+            return Ok(file);
+        }
         let name = self.path.file_name().unwrap_or_default();
         if still_plugged(&self.driver, &Path::new("/sys/block").join(name).join("device")) { Ok(file) } else { Err(Failure::Refused) }
     }

@@ -133,7 +133,7 @@ const Cell = (() => {
   function offered(action, view) {
     const drive = action.drive ? view.drives[action.drive - 1] : null;
     if (action.drive && !drive) return null;
-    const text = { open_drive: ["Open " + drive?.name, "Open"], open_area: ["Open " + AREA_NAMES[action.area] + " of " + drive?.name, "Open"], check_drive: ["Check " + drive?.name + " in detail. SSID has no function that writes or erases your data.", "Check"], check_all: ["Check every drive in detail. SSID has no function that writes or erases your data.", "Check all"], open_settings: ["Open the settings", "Open"] }[action.kind];
+    const text = { open_drive: ["Open " + drive?.name, "Open"], open_area: ["Open " + AREA_NAMES[action.area] + " of " + drive?.name, "Open"], check_drive: ["Check " + drive?.name + " in detail. A check asks the drive only for data.", "Check"], check_all: ["Check every drive in detail. A check asks the drives only for data.", "Check all"], open_settings: ["Open the settings", "Open"] }[action.kind];
     return text ? { kind: action.kind, area: action.area, key: drive?.key, text: text[0], button: text[1] } : null;
   }
   /* Does a step the person pressed. Returns why it was not possible, or nothing. */

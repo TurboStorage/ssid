@@ -18,6 +18,8 @@ zip={version="9",default-features=false,features=["deflate"]}
 [features]
 # Opens VLO's page and imports reports, but neither downloads nor starts VLO's tools.
 vlo-page-only=[]
+[dev-dependencies]
+drive-routes={path="../../crates/drive-routes",features=["tape"]}
 [build-dependencies]
 tauri-build="2"
 

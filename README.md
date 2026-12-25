@@ -1,6 +1,6 @@
 # SSID
 
-SSID shows what is inside an SSD: the controller, the flash and how it is laid out, health, wear, links and drivers, on one screen. It has no function that writes or erases your data.
+SSID shows what is inside an SSD: the controller, the flash and how it is laid out, health, wear, links and drivers, on one screen.
 
 ![SSID with an example drive: board drawing, flash layout, health, driver and connection](docs/images/overview.webp)
 
@@ -14,6 +14,8 @@ SSID shows what is inside an SSD: the controller, the flash and how it is laid o
 [All releases and checksums](https://github.com/TurboStorage/ssid/releases) · [Website](https://eyesonflash.com/software/ssid/)
 
 The Windows file is not signed, so Windows shows a SmartScreen warning the first time. Compare the file with `SHA256SUMS.txt` first.
+
+**Got SSID before?** 0.1.1 built before 2026-12-25 20:41 UTC sends Phison drives a request whose effect is not known, in every check and without asking first. So does 0.1.0. Download it again. The new 0.1.1 shows when it was built under Settings, About. The old one shows nothing there.
 
 ## What it does
 
@@ -33,14 +35,14 @@ The Windows file is not signed, so Windows shows a SmartScreen warning the first
 
 ![The same screen in four of the looks: Petrol, Cobalt, Jade and Crimson](docs/images/looks.webp)
 
-The pictures show made-up drives.
+The pictures show made-up drives. On a real Phison drive, the flash layout appears after you press the button for it.
 
 ## What it does not do
 
-- **It has no function that writes or erases your data.** Before it reads a Phison drive's own data, SSID sends [one fixed command](docs/LIMITS.md#what-ssid-sends-to-a-drive) that has no public documentation. It carries none of your data and no address. What it does inside the drive is not known.
+- **It does not read the flash of a Phison drive by itself.** For that it first has to send the drive [a request whose effect is not known](docs/LIMITS.md#what-ssid-sends-to-a-drive), so it waits until you press the button for it. If your computer runs from that drive, save your work first: the PC may freeze.
 - **It does not show the flash layout of every drive.** It reads Phison E18 and E27T and Silicon Motion SM2262 drives. Other Phison and Silicon Motion NVMe controllers are marked "Experimental": SSID has had too little testing on them, so their values can still be wrong.
 - **It does not measure speed.** Clocks and flash speed are settings that the controller reports.
-- **SMART values of SATA drives are new.** So far they were tested only with made-up data.
+- **SMART values of SATA drives are new.** No real SATA drive has been read yet, only made-up data and one emulated drive on Linux.
 - **PCIe speed and lanes were compared with a second tool on two drives only,** one on Windows and one on Linux. Both agreed.
 - **Linux is less tested than Windows.** There SSID has read a Phison E18 and a Phison E27T drive with its own code, and name and health through one ASMedia USB enclosure. The views for driver, connection, host memory and filters ran on those two Phison drives. For USB, Thunderbolt and SATA drives these views were tested only with made-up data.
 

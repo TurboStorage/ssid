@@ -91,6 +91,8 @@ const TIMEOUT: u32 = 1460;
 struct Handle(isize);
 impl Handle {
     fn open(path: &str, access: u32) -> Result<Self, u32> {
+        #[cfg(feature = "tape")]
+        let path = if crate::tape::running() { "NUL" } else { path };
         let name = wide(path);
         // SAFETY: `name` ends in a zero and outlives the call. Opening shares the disk and changes nothing.
         let handle = unsafe { CreateFileW(name.as_ptr(), access, 3, std::ptr::null(), 3, 0, std::ptr::null()) };
@@ -102,6 +104,10 @@ impl Handle {
         }
     }
     fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+        #[cfg(feature = "tape")]
+        if let Some(answer) = crate::tape::control(code, input, output) {
+            return answer;
+        }
         let mut returned = 0u32;
         // SAFETY: both buffers are valid for the lengths passed, and the call waits for the result.
         let ok = unsafe {
@@ -281,6 +287,10 @@ pub fn seal(number: u32) -> Option<crate::Seal> {
 
 /// The seal of every disk that has one.
 pub fn seals() -> Vec<crate::Seal> {
+    #[cfg(feature = "tape")]
+    if crate::tape::running() {
+        return Vec::new();
+    }
     interfaces(&DISKS).iter().filter_map(|path| {
         let mut out = [0u8; 12];
         Handle::open(path, 0).ok()?.control(DEVICE_NUMBER, &[], &mut out).ok()?;
@@ -438,6 +448,10 @@ fn plugged(instance: &str, node: u32) -> String {
 /// Whether the USB adapter is still the one that was looked at, and was not pulled out since. While it is there, its disk
 /// number belongs to nobody else. Always true for a drive without one.
 fn still_plugged(driver: &Driver) -> bool {
+    #[cfg(feature = "tape")]
+    if crate::tape::running() {
+        return true;
+    }
     let Some(instance) = driver.usb.and(driver.plugged.split(' ').next()) else { return driver.usb.is_none() };
     let (id, mut node) = (instance.encode_utf16().chain([0]).collect::<Vec<_>>(), 0u32);
     // SAFETY: the ID ends in a zero, and only a device that is present is found.
@@ -566,6 +580,11 @@ pub fn temperatures(descriptor: &[u8]) -> Option<Temperatures> {
     Some(Temperatures { current: Some(current), warning: limit(10).or_else(|| limit(28)), critical: limit(8), sensors: all.into_iter().skip(1).flatten().collect() })
 }
 
+#[cfg(feature = "tape")]
+pub(crate) fn forget_routes() {
+    known(|known| known.clear());
+}
+
 /// One physical disk and the driver that serves it.
 pub struct Drive {
     number: u32,
@@ -580,6 +599,10 @@ pub struct Drive {
 impl Drive {
     pub fn open(number: u32) -> Result<Self, Refusal> {
         let handle = Handle::open(&format!(r"\\.\PhysicalDrive{number}"), 0).map_err(|_| Refusal::NoDisk)?;
+        #[cfg(feature = "tape")]
+        if let Some((listed, driver)) = crate::tape::about() {
+            return Ok(Self { number, handle, listed, driver, link: None, found: None, bridge: Bridge::default() });
+        }
         let listed = listed(&handle).ok_or(Refusal::NoDisk)?;
         let (driver, link) = driver(number);
         Ok(Self { number, handle, listed, driver, link, found: None, bridge: Bridge::default() })
