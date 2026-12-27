@@ -18,10 +18,11 @@ test("only a press of its own button starts a read with an unknown effect", () =
   const count = (text, words) => text.split(words).length - 1;
   assert.equal(count(page, "ssid_read_on_press"), 1);
   assert.equal(count(rest, "ssid_read_on_press") + count(rest, "readOnPress"), 0);
-  // The function itself, and the one button that calls it. Nothing else does.
-  assert.equal(count(page, "readOnPress"), 2);
-  assert.equal(count(page, 'button.addEventListener("click", () => readOnPress(disk, live))'), 1);
-  assert.equal(count(page, "pressLine"), 2);
+  // The function itself, and the two places that hand it to the button. Nothing else calls it.
+  assert.equal(count(page, "readOnPress"), 3);
+  assert.equal(count(page, "askFlashId: disk.controllerToken ? () => readOnPress(disk, live) : null"), 2);
+  assert.equal(count(page, "askFlashId"), 4);
+  assert.equal(count(page, 'button.addEventListener("click", data.askFlashId)'), 1);
   // No script looks the button up to press it by itself.
   assert.doesNotMatch(page + rest, /(querySelector|closest|matches)[^;\n]*id-line/);
   assert.equal(count(rest, "id-line") + count(rest, "Read the flash "), 0);

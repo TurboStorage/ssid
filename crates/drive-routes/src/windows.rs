@@ -213,6 +213,11 @@ fn volume_nodes(disk: u32) -> Vec<u32> {
     }).filter_map(|path| node_of(path)).collect()
 }
 
+/// How many volumes lie on a disk, also those without a letter.
+pub fn volumes_on(disk: u32) -> usize {
+    volume_nodes(disk).len()
+}
+
 fn stack_of(node: u32) -> Vec<String> {
     let units: Vec<u16> = property(node, &STACK).unwrap_or_default().chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
     units.split(|unit| *unit == 0).filter(|part| !part.is_empty()).map(String::from_utf16_lossy).collect()

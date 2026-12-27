@@ -8,14 +8,14 @@ SSID shows what is inside an SSD: the controller, the flash and how it is laid o
 
 | System | File |
 |---|---|
-| Windows 11, 64-bit | [SSID-0.1.1-windows-x64.zip](https://github.com/TurboStorage/ssid/releases/download/v0.1.1/SSID-0.1.1-windows-x64.zip) |
-| Linux, 64-bit Intel or AMD | [SSID-0.1.1-linux-x64.tar.gz](https://github.com/TurboStorage/ssid/releases/download/v0.1.1/SSID-0.1.1-linux-x64.tar.gz) |
+| Windows 11, 64-bit | [SSID-0.1.2-windows-x64.zip](https://github.com/TurboStorage/ssid/releases/download/v0.1.2/SSID-0.1.2-windows-x64.zip) |
+| Linux, 64-bit Intel or AMD | [SSID-0.1.2-linux-x64.tar.gz](https://github.com/TurboStorage/ssid/releases/download/v0.1.2/SSID-0.1.2-linux-x64.tar.gz) |
 
 [All releases and checksums](https://github.com/TurboStorage/ssid/releases) · [Website](https://eyesonflash.com/software/ssid/)
 
 The Windows file is not signed, so Windows shows a SmartScreen warning the first time. Compare the file with `SHA256SUMS.txt` first.
 
-**Got SSID before?** 0.1.1 built before 2026-12-25 20:41 UTC sends Phison drives a request whose effect is not known, in every check and without asking first. So does 0.1.0. Download it again. The new 0.1.1 shows when it was built under Settings, About. The old one shows nothing there.
+**Got SSID before?** Version 0.1.0, and 0.1.1 built before 2026-12-25 20:41 UTC, send Phison drives a request whose effect is not known, in every check and without asking first. Please update.
 
 ## What it does
 
@@ -27,7 +27,7 @@ The Windows file is not signed, so Windows shows a SmartScreen warning the first
 
 ![An example Thunderbolt drive with its driver, both links, host memory and filter drivers](docs/images/connection.webp)
 
-**How worn the flash is.** Flash IDs, bad blocks and the erase count of every block, explained next to the numbers. Silicon Motion SM2262 drives give these to SSID directly. For Phison and other drives they come from a [report by VLO's tools](docs/CONTROLLERS.md#vlos-tools) that you open in SSID.
+**How worn the flash is.** Flash IDs, bad blocks and the erase count of every block, explained next to the numbers. Silicon Motion SM2262 drives give these to SSID directly. A Phison drive in a slot can give its flash ID, after you press the button for it: proven on a Phison E18 on Linux, experimental on Windows and on other Phison controllers. For many other controllers, NVMe, SATA and USB, SSID has reads with the maker's own commands, each behind its own button and [all experimental](docs/LIMITS.md#what-ssid-sends-to-a-drive): most were tested with made-up drives only. The rest comes from a [report by VLO's tools](docs/CONTROLLERS.md#vlos-tools) that you open in SSID.
 
 ![Erase counts and bad blocks of an example report, as a chart and a block map](docs/images/wear.webp)
 
@@ -40,11 +40,12 @@ The pictures show made-up drives. On a real Phison drive, the flash layout appea
 ## What it does not do
 
 - **It does not read the flash of a Phison drive by itself.** For that it first has to send the drive [a request whose effect is not known](docs/LIMITS.md#what-ssid-sends-to-a-drive), so it waits until you press the button for it. If your computer runs from that drive, save your work first: the PC may freeze.
-- **It does not show the flash layout of every drive.** It reads Phison E18 and E27T and Silicon Motion SM2262 drives. Other Phison and Silicon Motion NVMe controllers are marked "Experimental": SSID has had too little testing on them, so their values can still be wrong.
+- **It does not show the flash layout of every drive.** Phison E18 and E27T and Silicon Motion SM2262 drives were read for real, and so were an Intel H10 and an Intel H20 on Linux and one Phison E21 in a USB enclosure on Windows. Everything but the first three is experimental, and some of those reads send the controller a request or change a setting of the drive: read the line beside the button and save your files first. SSID opens the lock of no controller, so a locked one shows less. On a Phison drive the flash generation comes from the flash ID where SSID can read it and knows it. Without that, an E18 or E27T is named by comparing its block and page counts with drives whose flash ID is known, marked "matched from the layout", and where the counts match none, SSID says what it read. Other Phison and Silicon Motion NVMe controllers are marked "Experimental": SSID has had too little testing on them, so their values can still be wrong.
+- **It has no command that writes, erases or trims sectors,** the places where your files are. What some reads send to the controller instead is [listed here](docs/LIMITS.md#what-ssid-sends-to-a-drive).
 - **It does not measure speed.** Clocks and flash speed are settings that the controller reports.
 - **SMART values of SATA drives are new.** No real SATA drive has been read yet, only made-up data and one emulated drive on Linux.
 - **PCIe speed and lanes were compared with a second tool on two drives only,** one on Windows and one on Linux. Both agreed.
-- **Linux is less tested than Windows.** There SSID has read a Phison E18 and a Phison E27T drive with its own code, and name and health through one ASMedia USB enclosure. The views for driver, connection, host memory and filters ran on those two Phison drives. For USB, Thunderbolt and SATA drives these views were tested only with made-up data.
+- **Linux is less tested than Windows.** There SSID has read a Phison E18, a Phison E27T, an Intel H10 and an Intel H20 with its own code, and name and health through one ASMedia USB enclosure. The views for driver, connection, host memory and filters ran on these four drives. For USB, Thunderbolt and SATA drives these views were tested only with made-up data.
 
 More: [controllers and what was tested](docs/CONTROLLERS.md) · [USB enclosures](docs/USB-ENCLOSURES.md) · [all limits](docs/LIMITS.md)
 
@@ -56,8 +57,8 @@ More: [controllers and what was tested](docs/CONTROLLERS.md) · [USB enclosures]
 
 ```sh
 sudo apt install libwebkit2gtk-4.1-0 pkexec
-tar xzf SSID-0.1.1-linux-x64.tar.gz
-cd SSID-0.1.1-linux-x64
+tar xzf SSID-0.1.2-linux-x64.tar.gz
+cd SSID-0.1.2-linux-x64
 sudo ./install.sh
 ```
 
@@ -77,13 +78,13 @@ cargo test --workspace --locked
 node --test "apps/desktop/tests/*.test.mjs"
 ```
 
-Without `--features vlo-page-only` the Windows build can also download VLO's reading tools and start them for you.
+Without `--features vlo-page-only` the Windows build can also download VLO's tools and start some of them for you. The tools that write their requests to a sector are not among those it starts.
 
 | Folder | What is in it |
 |---|---|
 | `apps/desktop` | The app: window, drive reads, page and its tests |
 | `apps/cli` | The same decoding without a window: one JSON request per line |
-| `crates` | Shared parts: ways to reach a drive, page decoding, VLO reports |
+| `crates` | Shared parts: ways to reach a drive, the commands of each controller maker, page decoding, VLO reports |
 | `packaging/linux` | Installer and menu entry |
 | `docs` | Controllers, enclosures, limits and pictures |
 

@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "drive-routes"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "dtoa"
@@ -2046,6 +2046,13 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "maker-reads"
+version = "0.1.1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "markup5ever"
@@ -3331,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "ssid-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "uuid",
@@ -3339,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "ssid-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "cairo-rs",
@@ -3347,6 +3354,7 @@ dependencies = [
  "getrandom 0.4.4",
  "keyring",
  "libc",
+ "maker-reads",
  "rfd",
  "serde_json",
  "sha2 0.10.9",
@@ -3364,8 +3372,9 @@ dependencies = [
 
 [[package]]
 name = "ssid-service"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "maker-reads",
  "serde_json",
  "ssid-core",
  "ssid-vlo",
@@ -3373,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "ssid-vlo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ssid-core",
 ]

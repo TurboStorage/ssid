@@ -68,6 +68,16 @@ pub fn chip(driver: &Driver) -> Option<Chip> {
     })
 }
 
+/// Who made the chip in a USB adapter, also when it is one that takes no NVMe commands, such as a SATA adapter. None: not known.
+pub fn maker(driver: &Driver) -> Option<&'static str> {
+    chip(driver).map(Chip::maker).or(match driver.usb?.0 {
+        0x0BDA => Some("Realtek"),
+        0x174C => Some("ASMedia"),
+        0x152D => Some("JMicron"),
+        _ => None,
+    })
+}
+
 /// Whether the chip's own number is in the list, so that its USB descriptors need not be read.
 pub(crate) fn listed(driver: &Driver) -> bool {
     chip(&Driver { asmedia_layout: false, ..driver.clone() }).is_some()
@@ -161,6 +171,8 @@ pub enum Full {
     PhisonRequest,
     PhisonPage,
     SiliconMotionPage { page: u32, length: usize },
+    /// One command of a controller's maker, or a standard page, as a recipe built it. It fetches data or carries none.
+    Maker { entry: [u8; 64], length: usize },
 }
 
 /// The largest data step VLO's tools send.
@@ -175,7 +187,7 @@ impl Full {
             Full::SecurityReceive { length, .. } => usize::from(length),
             Full::PhisonRequest => 0,
             Full::PhisonPage => 4096,
-            Full::SiliconMotionPage { length, .. } => length,
+            Full::SiliconMotionPage { length, .. } | Full::Maker { length, .. } => length,
         }
     }
     fn entry(self) -> Option<[u8; 64]> {
@@ -212,6 +224,13 @@ impl Full {
                 word(48, page);
                 word(52, u32::from(page == 0x40));
             }
+            Full::Maker { entry, length } => {
+                // The two lowest bits of an opcode are the direction of its data.
+                let known = matches!(entry[0], 0x02 | 0x06 | 0xC0..=0xFF) && entry[0] & 3 == if length > 0 { 2 } else { 0 };
+                // 80FFh is the erase of a Phison controller.
+                let erase = entry[48..52] == [0xFF, 0x80, 0, 0];
+                return (known && !erase && length % 4 == 0 && entry[1..4] == [0; 3] && entry[8..40] == [0; 32]).then_some(entry);
+            }
         }
         Some(entry)
     }
@@ -219,6 +238,7 @@ impl Full {
     fn for_jmicron(self) -> Option<Self> {
         match self {
             Full::Nvme(Command::Log { id, length }) if length > JMICRON_LOG => matches!(id, 1 | 6).then_some(Full::Nvme(Command::Log { id, length: JMICRON_LOG })),
+            Full::Maker { entry, length } if entry[0] == 0x02 && length > JMICRON_LOG => None,
             other => Some(other),
         }
     }
@@ -388,6 +408,22 @@ mod tests {
         let reply = Bridge::default().full(chip, full, &send);
         (reply, asked.into_inner())
     }
+    #[test]
+    fn a_makers_command_never_carries_data_to_the_drive() {
+        let entry = |opcode: u8| { let mut entry = [0u8; 64]; entry[0] = opcode; entry };
+        for chip in [Chip::Realtek, Chip::Jmicron] {
+            assert!(steps(chip, Full::Maker { entry: entry(0xD2), length: 4096 }).is_some() && steps(chip, Full::Maker { entry: entry(0xD0), length: 0 }).is_some());
+            for (opcode, length) in [(0xD1, 512), (0xD1, 0), (0xD0, 512), (0xD2, 0), (0x80, 0), (0x84, 0), (0x10, 0), (0x11, 512), (0xD2, 8192)] {
+                assert!(steps(chip, Full::Maker { entry: entry(opcode), length }).is_none(), "{opcode:02X}h {length}");
+            }
+        }
+        let mut erase = entry(0xD0);
+        erase[48..50].copy_from_slice(&[0xFF, 0x80]);
+        assert!(steps(Chip::Realtek, Full::Maker { entry: erase, length: 0 }).is_none());
+        // A JMicron hangs at a long log.
+        assert!(steps(Chip::Jmicron, Full::Maker { entry: entry(0x02), length: 4096 }).is_none() && steps(Chip::Realtek, Full::Maker { entry: entry(0x02), length: 4096 }).is_some());
+    }
+
     const PAGE: &[u8] = include_bytes!("../fixtures/rtl9210-identify.bin");
     const IDENTIFY: Full = Full::Nvme(Command::IdentifyController);
 

@@ -1,13 +1,15 @@
 [package]
 name="ssid-desktop"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 publish = false
 [dependencies]
 drive-routes={path="../../crates/drive-routes"}
+maker-reads={path="../../crates/maker-reads"}
 ssid-service={path="../../crates/ssid-service"}
 serde_json.workspace=true
+base64="0.23"
 tauri="2"
 ureq={version="3.6",default-features=false,features=["rustls"]}
 sha2.workspace=true

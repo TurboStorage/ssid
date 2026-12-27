@@ -1,6 +1,6 @@
 //! Reads that need root on Linux. The window stays with the person who opened it. A second copy of this program, started
 //! through the system's own password window (pkexec), does whole operations for it and nothing else: list the drives, read
-//! their health, check one, and read one Identify page or one flash layout. It takes one JSON line for each on its input, answers on its output,
+//! their health, check one, and read one Identify page, one flash ID or one flash layout. It takes one JSON line for each on its input, answers on its output,
 //! opens no window, writes no file, and ends when its input closes, which also happens when SSID ends in any way.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -81,6 +81,8 @@ pub fn answer(what: &str, token: &str) -> Result<Value, String> {
         "health" => Ok(crate::health_now()),
         "check" => crate::check_controller(token).map(|(result, page)| json!({"result": result, "page": page})),
         "page" => crate::captured_page(token),
+        crate::makers::LIST => crate::makers::list(token),
+        what if what.starts_with(crate::makers::ASKED) => crate::makers::read(token, &what[crate::makers::ASKED.len()..]),
         what => match crate::press::Ask::from(what) {
             Some(ask) => crate::read_on_press(token, ask),
             None => Err("The helper does not know this request.".to_string()),
@@ -120,7 +122,7 @@ fn exchange(input: &mut impl Write, output: &mut impl BufRead, what: &str, token
 
 /// The helper can have ended after the command of a press was already on its way.
 pub fn lost(what: &str) -> String {
-    let sent = if crate::press::Ask::from(what).is_some() { format!(" {}", crate::press::SENT) } else { String::new() };
+    let sent = if crate::press::Ask::from(what).is_some() || what.starts_with(crate::makers::ASKED) { format!(" {}", crate::press::SENT) } else { String::new() };
     format!("SSID lost its administrator access. Allow it again to go on.{sent}")
 }
 
@@ -205,12 +207,20 @@ fn start_from(program: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+fn start_shell(script: &str) {
+    let mut child = Command::new("/bin/sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("a shell");
+    let (input, output) = (child.stdin.take().expect("input"), BufReader::new(child.stdout.take().expect("output")));
+    *helper() = Some(Helper { child, input, output });
+    RUNNING.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_helper_that_is_lost_during_a_press_may_have_sent_the_command() {
-        for (what, sent) in [("layout", true), ("check", false), ("list", false), ("health", false), ("page", false)] {
+        for (what, sent) in [("layout", true), ("flashId", true), ("check", false), ("list", false), ("health", false), ("page", false)] {
             assert_eq!(lost(what).ends_with(crate::press::SENT), sent, "{what}");
         }
     }
@@ -285,6 +295,22 @@ mod tests {
         let Helper { mut child, input, output } = helper().take().unwrap();
         drop((input, output));
         println!("helper ended: {:?}", child.wait().unwrap().code());
+    }
+
+    /// In a process of its own, because there is one helper for the whole program.
+    #[test]
+    #[ignore = "a part of the test after it"]
+    fn child_with_a_helper() {
+        start_shell("read line; case \"$line\" in *maker-reads*token-1*) echo '{\"ok\":[{\"id\":\"one\"}]}';; *) echo '{\"error\":\"another question\"}';; esac; read line");
+        assert_eq!(crate::makers::list_for_window("token-1"), Ok(json!([{"id": "one"}])));
+        println!("asked the helper");
+    }
+
+    #[test]
+    fn the_reads_for_a_drive_come_from_the_program_that_made_the_list() {
+        let child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "linux_helper::tests::child_with_a_helper", "--ignored", "--nocapture"]).output().unwrap();
+        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("asked the helper"), "{}", String::from_utf8_lossy(&child.stderr));
+        assert_eq!(answer(crate::makers::LIST, "no such drive"), Err("Stale or unknown controller selection.".to_string()));
     }
 
     #[test]

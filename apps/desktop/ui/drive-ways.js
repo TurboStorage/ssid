@@ -23,9 +23,9 @@ const DriveWays = (() => {
     return rate ? disk.cable.name + ", " + rate.wire + ", " + lanes(disk.cable.lanes) + other : disk.cable.name + other + ". " + (disk.cable.reason || "Its speed is not known.");
   }
   function inside(disk) {
-    if (disk.linkReason) return "Not told. " + disk.linkReason;
+    if (disk.linkReason) return "Not reported. " + disk.linkReason;
     const link = now(disk), most = best(disk);
-    return !link ? "Not told by the system" : link.text + (most && (most.gbs && link.gbs ? most.gbs > link.gbs * 1.01 : most.text !== link.text) ? " now, " + most.text + " at most" : most ? ", the most this drive can do" : "");
+    return !link ? "Not reported by the system" : link.text + (most && (most.gbs && link.gbs ? most.gbs > link.gbs * 1.01 : most.text !== link.text) ? " now, " + most.text + " at most" : most ? ", the most this drive can do" : "");
   }
   /* The slowest link SSID can see. A link that is not told is said so, because it could be slower still. */
   function limit(disk) {
@@ -103,6 +103,29 @@ const DriveWays = (() => {
     return [disk.pciController, disk.boardController].some((id) => /^(15b7:|1b4b:109[23]$)/i.test(id || ""));
   }
 
+  /* What stands in the place of the flash after a check that did not ask for it. `made`: whether SSID has a read made for this
+     controller, or undefined as long as the list of reads is not there. */
+  const noFlashYet = (disk, made) => noFlashRead(disk) ? "No read is known for its flash chips, memory or erase counts. SSID still shows its health and standard pages."
+    : made ? "The Flash tab has a read made for this controller, with its own button. A VLO report can fill it in too."
+    : made === undefined ? "The Flash tab shows the reads there are. A VLO report can fill it in too." : "SSID has no read made for this controller. A VLO report can fill it in.";
+
+  // The system can answer "Unknown" or 0 for a link that it does not see.
+  const linkShown = (disk) => Number(disk.currentLinkSpeed) > 0;
+
+  /* Whether a drive's own flash data came back: from a check, from a button of the page, or from a maker's read (`byMaker`).
+     A check alone does not mean that: most controllers are not asked for their flash. */
+  const flashWasRead = (result, byMaker) => !!byMaker || result?.smiComponents?.status === "live" || result?.smiComponents?.flashId?.ok === true;
+  /* The word where a check left a flash value open. */
+  const flashMissing = (result) => {
+    const flash = result?.smiComponents;
+    return !result ? "Not checked" : !flash ? "Not in the check" : flash.status === "live" ? "Not reported" : flash.status === "unknown-page" ? "Not known" : "Not read";
+  };
+  /* `about`: a drive's check result and whether a maker's read found its flash. A drive without a token cannot be read. */
+  function flashCount(disks, about) {
+    const able = disks.filter((disk) => disk.controllerToken || disk.runToken);
+    return able.filter((disk) => { const { result, byMaker } = about(disk); return flashWasRead(result, byMaker); }).length + " of " + able.length;
+  }
+
   function bitlockerTone(text) {
     if (/protection off|Being |paused/.test(text)) return "warn";
     return /: Encrypted/.test(text) ? "on" : /Not encrypted/.test(text) ? "no" : "none";
@@ -114,6 +137,6 @@ const DriveWays = (() => {
     for (const row of rows) if (row.firstChild.textContent === "Host memory") row.lastChild.textContent = hostMemoryLine(disk, result);
   }
 
-  return { cable, cableRate, inside, limit, short, driver, filters, filterList, hostMemory, hostMemoryLine, tellHostMemory, bitlocker, bitlockerTone, noFlashRead, now, best };
+  return { cable, cableRate, inside, limit, short, driver, filters, filterList, hostMemory, hostMemoryLine, tellHostMemory, bitlocker, bitlockerTone, noFlashRead, noFlashYet, flashWasRead, flashMissing, flashCount, linkShown, now, best };
 })();
 if (typeof module !== "undefined") module.exports = DriveWays;

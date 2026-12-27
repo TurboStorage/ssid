@@ -1,10 +1,11 @@
 [package]
 name="ssid-service"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 publish = false
 [dependencies]
+maker-reads={path="../../crates/maker-reads"}
 ssid-core={path="../../crates/ssid-core"}
 ssid-vlo={path="../../crates/ssid-vlo"}
 serde_json.workspace=true

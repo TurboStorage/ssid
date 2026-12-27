@@ -345,7 +345,7 @@ const DriveDetail = (() => {
     for (const [label, value, color] of steps) box.append(bar(label, value / top * 100, value < 1 ? value.toFixed(2) : value.toFixed(1), color));
     if (disk.cable) return say(box, (least[2] === "flash" ? "The flash is the limit." : "The slowest link: " + DriveWays.limit(disk).replace(/^The/, "the").replace(/\.$/, "") + ".") + (cable ? "" : " " + (disk.cable.reason || "")));
     if (can > now * 1.01) return say(box, "This slot holds the drive back. A PCIe " + disk.maxLinkSpeed + ".0 slot would raise the limit to " + can.toFixed(1) + " GB/s.", "warn");
-    return real.length < 2 ? say(box, real[0]?.[2] === "link" ? "Flash speed was not reported, so only the link is shown." : disk.usbBridge ? "The USB adapter hides the drive's link, so only the flash is shown." : "The link was not reported, so only the flash is shown.") : say(box, least[2] === "link" ? "The PCIe link is the limit. The flash can deliver more." : "The flash is the limit. The link has room to spare.");
+    return real.length < 2 ? say(box, real[0]?.[2] === "link" ? "The flash speed is not known, so only the link is shown." : disk.usbBridge ? "The USB adapter hides the drive's link, so only the flash is shown." : "The link was not reported, so only the flash is shown.") : say(box, least[2] === "link" ? "The PCIe link is the limit. The flash can deliver more." : "The flash is the limit. The link has room to spare.");
   }
 
   function flashSpeed(facts) {
@@ -377,14 +377,17 @@ const DriveDetail = (() => {
   }
 
   function wearBudget(disk, facts, result) {
-    if (!facts.rawBytes || !facts.cycles) return null;
+    // Without a health log or the controller's erase counts there is nothing to hold against the budget.
+    const known = disk.smart?.ok === true;
+    if (!facts.rawBytes || !facts.cycles || !known && !(Number(result.smiComponents?.wear?.tlc?.average) > 0)) return null;
     const budget = facts.rawBytes * facts.cycles, written = Number(disk.smart?.hostWrittenBytes) || 0, average = Number(result.smiComponents?.wear?.tlc?.average) || 0;
     const box = chart("Flash wear budget", "", "flash"), used = Number(disk.smart?.percentageUsed);
     const value = el("p", "chart-big", bytes(budget));
     value.append(el("small", "", " can be written to the flash"));
-    box.append(value, bar("You wrote", written / budget * 100, bytes(written), "write"));
+    box.append(value);
+    if (known) box.append(bar("You wrote", written / budget * 100, bytes(written), "write"));
     if (average) box.append(bar("Flash took", average / facts.cycles * 100, bytes(average * facts.rawBytes), "flash"));
-    box.append(bar("Drive says used", used, Number.isFinite(used) ? used + "%" : "", used >= 100 ? "bad" : used >= 80 ? "warn" : "ctrl"));
+    if (known) box.append(bar("Drive says used", used, Number.isFinite(used) ? used + "%" : "", used >= 100 ? "bad" : used >= 80 ? "warn" : "ctrl"));
     return say(box, whole(facts.cycles) + " erases for each block, times " + bytes(facts.rawBytes) + " of flash.");
   }
 

@@ -23,7 +23,7 @@ pub use frames::{AtaRead, Command, Reply};
 pub use linux::Drive;
 pub use pages::{Listed, Tie};
 #[cfg(windows)]
-pub use windows::{seal, seals, temperatures, Drive, Link, Temperatures};
+pub use windows::{seal, seals, temperatures, volumes_on, Drive, Link, Temperatures};
 
 /// What tells that a disk number still means the same drive: what the system says about the drive, its size, the place
 /// the system gave it, and when it arrived there. The drive itself is asked nothing for it.

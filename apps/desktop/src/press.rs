@@ -9,64 +9,79 @@ use std::sync::Mutex;
 pub enum Ask {
     /// The controller's own page about its flash, memory and clocks.
     Layout,
+    FlashId,
 }
 
 impl Ask {
     pub fn name(self) -> &'static str {
         match self {
             Ask::Layout => "layout",
+            Ask::FlashId => "flashId",
         }
     }
     pub fn from(name: &str) -> Option<Self> {
-        [Ask::Layout].into_iter().find(|ask| ask.name() == name)
+        [Ask::Layout, Ask::FlashId].into_iter().find(|ask| ask.name() == name)
     }
 }
 
 /// Stands for one press of a button. Only `take` makes it, it cannot be copied, and a read that waits for its button uses it up.
 #[derive(Debug, PartialEq)]
-pub struct Pressed(());
+pub struct Pressed {
+    seen: Value,
+}
 
-/// The one read each drive waits for, by token.
-static OFFERS: Mutex<Option<HashMap<String, Ask>>> = Mutex::new(None);
+impl Pressed {
+    /// What SSID knew about the controller when it made the offer.
+    pub fn seen(&self) -> &Value {
+        &self.seen
+    }
+}
+
+/// The one read each drive waits for, by token, with what is known about the controller so far.
+static OFFERS: Mutex<Option<HashMap<String, (Ask, Value)>>> = Mutex::new(None);
 
 /// Keeps the offer in an answer for its button. An answer without one takes an older offer back.
 pub fn keep(token: &str, read: &Value) {
     let mut offers = OFFERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let offers = offers.get_or_insert_with(HashMap::new);
     offers.remove(token);
-    if read["status"] == "offer" {
-        offers.insert(token.to_string(), Ask::Layout);
+    if read["flashId"]["offer"] == true {
+        let ask = if read["status"] == "offer" { Ask::Layout } else { Ask::FlashId };
+        offers.insert(token.to_string(), (ask, read["components"].clone()));
     }
 }
 
-/// Takes the offer for this very read. A second press finds none and gets nothing.
+/// Takes the offer for this very read. A second press that was meant for the read before finds another offer or none, and gets nothing.
 pub fn take(token: &str, ask: Ask) -> Result<Pressed, String> {
     let mut offers = OFFERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let offers = offers.get_or_insert_with(HashMap::new);
-    if offers.get(token) != Some(&ask) {
-        return Err("Check the drive first.".to_string());
+    if offers.get(token).is_some_and(|(kept, _)| *kept == ask) {
+        if let Some((_, seen)) = offers.remove(token) {
+            return Ok(Pressed { seen });
+        }
     }
-    offers.remove(token);
-    Ok(Pressed(()))
+    Err("Check the drive first.".to_string())
 }
 
 /// What a press brought for a drive of the list: the layout, and when a read went out that brought nothing.
 #[derive(Default)]
 struct Earlier {
     layout: Option<Value>,
-    asked: Option<u64>,
+    asked: Option<(Ask, u64)>,
 }
 /// By what the drive says about itself, because its token is new after every refresh of the list.
 static EARLIER: Mutex<Option<HashMap<String, Earlier>>> = Mutex::new(None);
 
 /// Remembers what one press brought, so that the next check of the same drive neither forgets it nor asks for it again.
-pub fn remember(drive: &str, told: &Value, now: u64) {
+pub fn remember(drive: &str, ask: Ask, told: &Value, now: u64) {
     let mut all = EARLIER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let earlier = all.get_or_insert_with(HashMap::new).entry(drive.to_string()).or_default();
     if told["status"].is_string() {
         earlier.layout = Some(told.clone());
+    } else if let (Some(layout), true) = (&mut earlier.layout, told["ok"] == true) {
+        layout["flashId"] = told.clone();
     } else if told["sent"] == true {
-        earlier.asked = Some(now);
+        earlier.asked = Some((ask, now));
     }
 }
 
@@ -75,10 +90,13 @@ pub fn with_earlier(drive: &str, mut offer: Value) -> Value {
     let all = EARLIER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(earlier) = all.as_ref().and_then(|all| all.get(drive)).filter(|_| offer["status"] == "offer") else { return offer };
     if let Some(layout) = &earlier.layout {
-        return layout.clone();
+        offer = layout.clone();
     }
-    if let Some(when) = earlier.asked {
-        offer["askedAt"] = json!(when.max(offer["askedAt"].as_u64().unwrap_or(0)));
+    if let Some((ask, when)) = earlier.asked {
+        // Both reads begin with the same request, so the first button tells of either.
+        if (offer["status"] == "offer" || ask == Ask::FlashId) && offer["flashId"]["offer"] == true {
+            offer["flashId"]["askedAt"] = json!(when.max(offer["flashId"]["askedAt"].as_u64().unwrap_or(0)));
+        }
     }
     offer
 }
@@ -109,13 +127,13 @@ pub fn drive_behind(token: &str) -> Option<String> {
 
 /// The window keeps for itself that a press through the helper sent something, whatever came of it.
 #[cfg(target_os = "linux")]
-pub fn heard(drive: &str, answer: &Result<Value, String>, now: u64) {
+pub fn heard(drive: &str, ask: Ask, answer: &Result<Value, String>, now: u64) {
     let sent = match answer {
         Ok(told) => told["sent"] == true || told["ok"] == true || told["status"].is_string(),
         Err(error) => error.contains(SENT),
     };
     if sent {
-        remember(drive, &json!({"sent": true}), now);
+        remember(drive, ask, &json!({"sent": true}), now);
     }
 }
 
@@ -168,20 +186,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_check_allows_one_read() {
+    fn one_check_allows_one_read_and_only_the_one_on_the_button() {
         let none = || Err("Check the drive first.".to_string());
-        let layout = json!({"status": "offer"});
+        let layout = json!({"status": "offer", "flashId": {"ok": false, "offer": true}});
+        let id = json!({"status": "live", "components": {"dies_per_ce": 2}, "flashId": {"ok": false, "offer": true}});
         assert_eq!(take("press-1", Ask::Layout), none(), "nothing was checked");
         keep("press-1", &layout);
-        assert_eq!(take("press-2", Ask::Layout), none(), "another drive");
-        assert_eq!(take("press-1", Ask::Layout), Ok(Pressed(())));
-        assert_eq!(take("press-1", Ask::Layout), none(), "a second press");
-        for later in [json!({"status": "live"}), json!({"status": "unavailable"}), Value::Null] {
+        assert_eq!((take("press-2", Ask::Layout), take("press-1", Ask::FlashId)), (none(), none()), "another drive, another button");
+        assert_eq!(take("press-1", Ask::Layout).map(|pressed| pressed.seen().clone()), Ok(Value::Null));
+        // Two quick presses of the first button: by the time the second one is looked at, the drive waits for the next read.
+        keep("press-1", &id);
+        assert_eq!(take("press-1", Ask::Layout), none());
+        assert_eq!(take("press-1", Ask::FlashId).map(|pressed| pressed.seen().clone()), Ok(json!({"dies_per_ce": 2})));
+        assert_eq!(take("press-1", Ask::FlashId), none(), "a second press");
+        for later in [json!({"status": "live", "flashId": {"ok": true, "hex": "2C"}}), json!({"status": "live", "flashId": {"ok": false, "error": "No."}}), json!({"status": "unavailable"}), Value::Null] {
             keep("press-1", &layout);
             keep("press-1", &later);
             assert_eq!(take("press-1", Ask::Layout), none(), "a newer check without an offer takes the old one back");
         }
-        assert_eq!((Ask::from("layout"), Ask::from("Layout"), Ask::from("")), (Some(Ask::Layout), None, None));
+        assert_eq!((Ask::from("layout"), Ask::from("flashId"), Ask::from("Layout"), Ask::from("")), (Some(Ask::Layout), Some(Ask::FlashId), None, None));
     }
 
     #[test]
@@ -218,15 +241,19 @@ mod tests {
 
     #[test]
     fn the_next_check_keeps_what_a_press_brought() {
-        let offer = || json!({"status": "offer"});
+        let offer = || json!({"status": "offer", "maker": "Phison", "flashId": {"ok": false, "offer": true}});
         assert_eq!(with_earlier("kept-1", offer()), offer());
-        remember("kept-1", &json!({"ok": false, "error": "The flash layout was not read. Timed out."}), 5);
+        remember("kept-1", Ask::Layout, &json!({"ok": false, "error": "The flash layout was not read. Timed out."}), 5);
         assert_eq!(with_earlier("kept-1", offer()), offer(), "nothing went out");
-        remember("kept-1", &json!({"ok": false, "error": "The flash layout was not read. No page SSID can use came back.", "sent": true}), 7);
-        assert_eq!(with_earlier("kept-1", offer()), json!({"status": "offer", "askedAt": 7}));
-        let layout = json!({"status": "live", "readAt": 8, "components": {"dies_per_ce": 1}});
-        remember("kept-1", &layout, 8);
+        remember("kept-1", Ask::Layout, &json!({"ok": false, "error": "The flash layout was not read. No page SSID can use came back.", "sent": true}), 7);
+        assert_eq!(with_earlier("kept-1", offer())["flashId"], json!({"ok": false, "offer": true, "askedAt": 7}));
+        let layout = json!({"status": "live", "readAt": 8, "components": {"dies_per_ce": 1}, "flashId": {"ok": false, "offer": true, "tried": true}});
+        remember("kept-1", Ask::Layout, &layout, 8);
         assert_eq!(with_earlier("kept-1", offer()), layout);
+        remember("kept-1", Ask::FlashId, &json!({"ok": false, "error": "The answer does not have a form SSID knows, so no flash ID is shown.", "sent": true}), 9);
+        assert_eq!(with_earlier("kept-1", offer())["flashId"], json!({"ok": false, "offer": true, "tried": true, "askedAt": 9}));
+        remember("kept-1", Ask::FlashId, &json!({"ok": true, "hex": "2C"}), 10);
+        assert_eq!(with_earlier("kept-1", offer())["flashId"], json!({"ok": true, "hex": "2C"}));
         assert_eq!(with_earlier("kept-2", offer()), offer(), "another drive");
         assert_eq!(with_earlier("kept-1", json!({"status": "unavailable"})), json!({"status": "unavailable"}), "a check that could not offer it says so");
     }

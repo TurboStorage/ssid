@@ -2,6 +2,9 @@
 //! Nothing here opens a device, starts a program or uses the network.
 
 mod nvme_detail;
+mod flash_ids;
+mod flash_names;
+use maker_reads::evidence::Level;
 mod vlo_files;
 
 use serde_json::{json, Value};
@@ -38,6 +41,10 @@ fn exact_controller(vid: &str, did: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Whose number the first half of a PCI number is. A brand can put its own there.
+pub fn controller_maker(pci: (u16, u16)) -> Option<&'static str> {
+    vendor_hint(&format!("{:04X}", pci.0))
+}
 fn vendor_hint(vid: &str) -> Option<&'static str> {
     Some(match vid {
         "1987" => "Phison",
@@ -66,6 +73,7 @@ fn maker_hint(first_byte: u8) -> Option<&'static str> {
         0x45 => "SanDisk / WD",
         0x89 => "Intel",
         0x9B => "YMTC",
+        0xB5 => "SpecTek",
         _ => return None,
     })
 }
@@ -263,6 +271,13 @@ fn other_smi_page(bytes: &[u8]) -> Value {
     })
 }
 
+/// The name of a flash ID, and whether nothing but VLO's program says so.
+fn flash_name(hex: &str) -> Option<(String, bool)> {
+    let byte = |at: usize| u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok();
+    let flash = flash_ids::named(&(0..6).map(byte).collect::<Option<Vec<u8>>>()?)?;
+    Some((flash.name, flash.level == Level::Code))
+}
+
 fn page_components(request: &Value) -> Value {
     let Some(page) = request.get("page").and_then(Value::as_array) else {
         return err("components page must be an array");
@@ -326,6 +341,17 @@ fn page_components(request: &Value) -> Value {
     if !limitations.iter().any(|l| l == dram_limitation) {
         limitations.push(dram_limitation.to_string());
     }
+    // One generation is named only when every ID names the same one.
+    let mut names = nand.iter().map(|row| row["hex"].as_str().and_then(flash_name));
+    let family = names.next().flatten().filter(|(first, _)| names.all(|name| name.is_some_and(|(name, _)| name == *first)));
+    let mut settings = settings;
+    if let Some((family, _)) = family {
+        settings["nandFamily"] = json!(family);
+        // Banks of one name can come from different rules, so one unchecked rule marks the whole.
+        if nand.iter().any(|row| row["hex"].as_str().and_then(flash_name).is_some_and(|(_, code_only)| code_only)) {
+            settings["nandFamilyCodeOnly"] = json!(true);
+        }
+    }
     let dies_per_ce = dies_from_ids(&ids);
     if dies_per_ce.is_some() {
         limitations.push("Dies per chip enable come from the third flash ID byte.".to_string());
@@ -344,20 +370,6 @@ fn page_components(request: &Value) -> Value {
         "nand": nand,
     })
 }
-/// Name the flash from its layout. The information page has no flash ID, so only a per-die layout that
-/// was also seen next to a full flash ID is named (98 49 A9 03 7E E5 and 2C C3 08 32 EA 30).
-fn nand_family(maker: u8, bits_per_cell: u32, dies_per_ce: Option<u32>, blocks_per_ce: Option<u16>, pages: Option<u16>) -> Option<&'static str> {
-    let (dies, blocks) = (dies_per_ce?, u32::from(blocks_per_ce?));
-    if bits_per_cell != 3 || blocks % dies != 0 {
-        return None;
-    }
-    match (maker, blocks / dies, pages?) {
-        (0x98, 1215, 7320) => Some("BiCS6, 162 layers, 1 Tb dies"),
-        (0x2C, 2208, 2112) => Some("B47R, 176 layers, 512 Gb dies"),
-        _ => None,
-    }
-}
-
 /// Decode the system information page of a PS5018 or PS5027. The chip enable count, its bit mask and
 /// the channel layout must agree with each other before anything is shown.
 fn do_ps_system(request: &Value) -> Value {
@@ -387,17 +399,19 @@ fn do_ps_system(request: &Value) -> Value {
     let cell_type = ["SLC", "MLC", "TLC", "QLC", "PLC"][bits_per_cell as usize - 1];
     let dies_per_ce = Some(u32::from(page[if e18 { 0x0F } else { 0x0E }])).filter(|dies| (1..=16).contains(dies));
     let planes = Some(page[0x0F]).filter(|planes| !e18 && (1..=8).contains(planes));
-    let (blocks, pages) = if e18 { (word(0x0C), word(0x0A)) } else { (word(0x08), word(0x0A)) };
-    let family = nand_family(page[3], bits_per_cell, dies_per_ce, blocks, pages);
+    // The PS5027 counts the pages of a block at 0x08 and the blocks of a chip enable at 0x0A.
+    let (blocks, pages) = if e18 { (word(0x0C), word(0x0A)) } else { (word(0x0A), word(0x08)) };
+    let family = flash_names::family(page[3], bits_per_cell, dies_per_ce, blocks, pages);
+    let note = family.is_none().then(|| maker_hint(page[3]).map(|maker| flash_names::unnamed(maker, cell_type, blocks, pages))).flatten();
     let mut limitations = vec!["Values come from the controller's own information page. Clocks, flash speed and memory are settings, not measurements."];
     if !e18 {
         limitations.push("This controller has no DRAM and borrows memory from the computer.");
     }
     if family.is_some() {
-        limitations.push("The flash family is matched from the block, page and die counts, not read from a flash ID.");
+        limitations.push("The flash family is named by comparing the maker, cell type and pages per block with drives whose flash ID is known. The die size is worked out from the block count. Neither is read from a flash ID.");
     }
     let dram_type = Some(page[0x45]).filter(|kind| e18 && (3..=5).contains(kind)).map(|kind| format!("DDR{kind}"));
-    json!({
+    let mut read = json!({
         "ok": true,
         "source": "page",
         "controller": if e18 { "PS5018-E18" } else { "PS5027-E27T" },
@@ -414,6 +428,7 @@ fn do_ps_system(request: &Value) -> Value {
             "flashMTs": word(if e18 { 0xB80 } else { 0x70 }),
             "nandMaker": maker_hint(page[3]),
             "nandFamily": family,
+            "nandFamilyNote": note,
             "cellType": cell_type,
             "blocksPerCe": blocks,
             "pagesPerBlock": pages,
@@ -425,8 +440,42 @@ fn do_ps_system(request: &Value) -> Value {
             "hostMemoryMB": request.get("hostMemoryMB").and_then(Value::as_u64).filter(|_| !e18),
         },
         "limitations": limitations,
-    })
+    });
+    // The import of VLO's PS5027 erase counts takes its number of super blocks from the word at 0x08.
+    if !e18 {
+        read["settings"]["eraseTableBlocks"] = json!(word(0x08));
+    }
+    read
 }
+
+/// The flash ID from the ID page of a PS controller: eight bytes, the same for every chip enable. It is shown only when the page
+/// has its known form and the ID agrees with what the information page of the same controller says about its flash.
+fn do_ps_flash_id(request: &Value) -> Value {
+    const FORM: &[u8] = &[0x49, 0x44, 0x01, 0x00];
+    let unknown = || err("The answer does not have a form SSID knows, so no flash ID is shown.");
+    let Some(page) = parse_byte_array(request, "page").filter(|page| page.len() == 4096 && page.starts_with(FORM)) else { return unknown() };
+    let id = &page[0xEA0..0xEA8];
+    if matches!(id[0], 0 | 0xFF) || id[1..6].iter().all(|byte| matches!(byte, 0 | 0xFF)) {
+        return unknown();
+    }
+    // An ID of a maker SSID has no name for is still shown.
+    let maker = maker_hint(id[0]);
+    // The third byte holds the dies per chip enable in bits 0 and 1, and the bits per cell less one in bits 2 and 3.
+    let dies = dies_from_ids(&[[id[0], id[1], id[2]]]);
+    let cells = dies.map(|_| ["SLC", "MLC", "TLC", "QLC"][usize::from(id[2] >> 2 & 3)]);
+    let same = |name: &str, value: Value| value.is_null() || request.get(name).is_none_or(|said| said.is_null() || *said == value);
+    if request.get("nandMaker").unwrap_or(&Value::Null) != &json!(maker) || !same("diesPerCe", json!(dies)) || !same("cellType", json!(cells)) {
+        return err("The answer does not agree with the controller's information page, so no flash ID is shown.");
+    }
+    let named = flash_ids::named(id);
+    let mut told = json!({"ok": true, "hex": id.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" "), "maker": maker.unwrap_or("maker not known"),
+        "name": named.as_ref().map(|flash| &flash.name), "planesPerDie": named.as_ref().and_then(|flash| flash.planes_per_die)});
+    if named.is_some_and(|flash| flash.level == Level::Code) {
+        told["codeOnly"] = json!(true);
+    }
+    told
+}
+
 /// The page of another PS controller. Its chip enable mask tells which of the two known layouts it follows, if any,
 /// and each value has to be a possible one. Blocks and pages are left out: the two layouts keep them in swapped
 /// places, so a wrong pick would go unnoticed.
@@ -446,6 +495,8 @@ fn other_ps_system(page: &[u8], drive_firmware: Option<&str>) -> Value {
     }
     let between = |offset: usize, low: u16, high: u16| le_u16(page, offset).filter(|value| (low..=high).contains(value));
     let dies_per_ce = Some(u32::from(page[if e18 { 0x0F } else { 0x0E }])).filter(|dies| dies.is_power_of_two() && *dies <= 16);
+    let cell_type = match page[if e18 { 0x08 } else { 0x06 }] { 1 => Some("SLC"), 2 => Some("MLC"), 3 => Some("TLC"), 4 => Some("QLC"), _ => None };
+    let note = maker_hint(page[3]).zip(cell_type).map(|(maker, cells)| format!("{} {cells}: SSID does not read the block and page counts of this controller yet, so it names no generation", maker.split(" / ").next().unwrap_or(maker)));
     json!({
         "ok": true,
         "experimental": true,
@@ -462,7 +513,8 @@ fn other_ps_system(page: &[u8], drive_firmware: Option<&str>) -> Value {
             "cpuMHz": between(if e18 { 0x38 } else { 0x6A }, 200, 3000),
             "flashMTs": between(if e18 { 0xB80 } else { 0x70 }, 200, 4800),
             "nandMaker": maker_hint(page[3]),
-            "cellType": match page[if e18 { 0x08 } else { 0x06 }] { 1 => Some("SLC"), 2 => Some("MLC"), 3 => Some("TLC"), 4 => Some("QLC"), _ => None },
+            "cellType": cell_type,
+            "nandFamilyNote": note,
             "planesPerDie": Some(page[0x0F]).filter(|planes| !e18 && matches!(planes, 1 | 2 | 4 | 6 | 8)),
             "cycleLimit": between(if e18 { 0x28C } else { 0x16 }, 100, 50_000),
             "dramType": Some(page[0x45]).filter(|kind| e18 && (3..=5).contains(kind)).map(|kind| format!("DDR{kind}")),
@@ -884,6 +936,7 @@ pub fn dispatch_value(request: Value) -> Value {
             None => err("nvme_sanitize log must be 512 bytes"),
         },
         "ps_system" => do_ps_system(&request),
+        "ps_flash_id" => do_ps_flash_id(&request),
         "vlo_files" => vlo_files::do_vlo_files(&request),
         "smi_health" => do_smi_health(&request),
         "smi_bad_blocks" => do_smi_bad_blocks(&request),
@@ -975,6 +1028,30 @@ mod tests {
     }
 
     #[test]
+    fn ps_system_names_a_flash_from_its_page_count_or_says_what_it_read() {
+        let mut page = vec![0u8; 4096];
+        page[..4].copy_from_slice(&[32, 8, 4, 0x98]);
+        page[0x08] = 3;
+        page[0x0A..0x0C].copy_from_slice(&1344u16.to_le_bytes());
+        page[0x0C..0x0E].copy_from_slice(&3324u16.to_le_bytes());
+        page[0x0F] = 1;
+        page[0x18..0x1C].copy_from_slice(&[0xFF; 4]);
+        page[0x28C..0x28E].copy_from_slice(&1700u16.to_le_bytes());
+        page[0xB80..0xB82].copy_from_slice(&1200u16.to_le_bytes());
+        page[0x190..0x196].copy_from_slice(b"PS5018");
+        page[0x19A..0x1A2].copy_from_slice(b"EXAMPLE3");
+        let read = |page: &[u8]| dispatch_value(json!({"op": "ps_system", "page": page}));
+        let r = read(&page);
+        assert_eq!((&r["channels"], &r["derived_die_count"], &r["firmware"]), (&json!(8), &json!(32), &json!("EXAMPLE3")));
+        let s = &r["settings"];
+        assert_eq!((&s["nandFamily"], &s["nandFamilyNote"]), (&json!("BiCS5, 112 layers, 512 Gb dies"), &json!(null)));
+        assert_eq!((&s["blocksPerCe"], &s["pagesPerBlock"], &s["cycleLimit"], &s["flashMTs"]), (&json!(3324), &json!(1344), &json!(1700), &json!(1200)));
+        page[0x0A..0x0C].copy_from_slice(&999u16.to_le_bytes());
+        let s = &read(&page)["settings"];
+        assert_eq!((&s["nandFamily"], &s["nandFamilyNote"]), (&json!(null), &json!("Kioxia TLC, 3,324 blocks, 999 pages: generation not in our list yet")));
+    }
+
+    #[test]
     fn ps_system_reads_the_dramless_page_and_refuses_others() {
         let mut page = vec![0u8; 4096];
         page[..14].copy_from_slice(&[16, 4, 4, 0x98, 0, 0, 3, 0, 0x7E, 0x09, 0x98, 0x1C, 0, 0]);
@@ -992,8 +1069,8 @@ mod tests {
         assert_eq!((&r["dies_per_ce"], &r["derived_die_count"]), (&json!(2), &json!(32)));
         assert_eq!(
             r["settings"],
-            json!({"layoutPage": true, "dramless": true, "dramType": null, "dramSizeMB": null, "dramMHz": null, "cpuMHz": 900, "flashMTs": 2000, "nandMaker": "Kioxia / Toshiba", "nandFamily": "BiCS6, 162 layers, 1 Tb dies", "cellType": "TLC",
-                "blocksPerCe": 2430, "pagesPerBlock": 7320, "planesPerDie": 4, "cycleLimit": 2000, "hostMemoryMB": 64})
+            json!({"layoutPage": true, "dramless": true, "dramType": null, "dramSizeMB": null, "dramMHz": null, "cpuMHz": 900, "flashMTs": 2000, "nandMaker": "Kioxia / Toshiba", "nandFamily": "BiCS6, 162 layers, 1 Tb dies", "nandFamilyNote": null, "cellType": "TLC",
+                "blocksPerCe": 7320, "pagesPerBlock": 2430, "eraseTableBlocks": 2430, "planesPerDie": 4, "cycleLimit": 2000, "hostMemoryMB": 64})
         );
         let mut unknown_layout = page.clone();
         unknown_layout[0x08] ^= 1;
@@ -1003,6 +1080,35 @@ mod tests {
         assert_eq!(read(&torn)["ok"], json!(false));
         assert_eq!(read(&torn)["unknownPage"], json!(true));
         assert_eq!(read(&page[..2048])["ok"], json!(false));
+    }
+
+    #[test]
+    fn a_flash_id_is_shown_only_from_a_known_page_that_agrees() {
+        let mut page = vec![0u8; 4096];
+        page[..4].copy_from_slice(&[0x49, 0x44, 1, 0]);
+        page[0xEA0..0xEA6].copy_from_slice(&[0x2C, 0xC3, 0x08, 0x32, 0xEA, 0x30]);
+        let read = |page: &[u8], maker: Value, dies: Value, cells: Value| dispatch_value(json!({"op": "ps_flash_id", "page": page, "nandMaker": maker, "diesPerCe": dies, "cellType": cells}));
+        let good = |page: &[u8]| read(page, json!("Micron"), json!(1), json!("TLC"));
+        assert_eq!(good(&page), json!({"ok": true, "hex": "2C C3 08 32 EA 30 00 00", "maker": "Micron", "name": "B47R, 176 layers, 512 Gb dies", "planesPerDie": null}));
+        assert_eq!(read(&page, json!("Micron"), Value::Null, Value::Null)["ok"], json!(true), "a value the information page left out is no disagreement");
+        for (maker, dies, cells) in [(json!("Intel"), json!(1), json!("TLC")), (Value::Null, json!(1), json!("TLC")), (json!("Micron"), json!(2), json!("TLC")), (json!("Micron"), json!(1), json!("QLC"))] {
+            let told = read(&page, maker, dies, cells);
+            assert!(told["ok"] == json!(false) && told["hex"].is_null() && told["error"].as_str().unwrap().contains("does not agree"), "{told}");
+        }
+        let changed = |at: usize, bytes: &[u8]| { let mut other = page.clone(); other[at..at + bytes.len()].copy_from_slice(bytes); other };
+        for other in [changed(0, &[0x50]), changed(2, &[2]), changed(0xEA0, &[0; 8]), changed(0xEA0, &[0xFF; 8]), changed(0xEA0, &[0x00]), changed(0xEA1, &[0; 5]), vec![0; 4096], vec![0x2C; 4096], page[..2048].to_vec(), Vec::new()] {
+            let told = good(&other);
+            assert!(told["ok"] == json!(false) && told["hex"].is_null() && told["error"].as_str().unwrap().contains("a form SSID knows"), "{told}");
+        }
+        // A maker without a name, on a page that names none either, and SpecTek.
+        let unnamed = changed(0xEA0, &[0x11]);
+        assert_eq!(read(&unnamed, Value::Null, Value::Null, Value::Null)["maker"], json!("maker not known"));
+        assert_eq!(read(&unnamed, json!("Micron"), json!(1), json!("TLC"))["ok"], json!(false));
+        assert_eq!(read(&changed(0xEA0, &[0xB5]), json!("SpecTek"), Value::Null, json!("TLC"))["maker"], json!("SpecTek"));
+        // Two dies per chip enable, another maker.
+        let kioxia = changed(0xEA0, &[0x98, 0x49, 0xA9, 0x03, 0x7E, 0xE5]);
+        assert_eq!(read(&kioxia, json!("Kioxia / Toshiba"), json!(2), json!("TLC"))["hex"], json!("98 49 A9 03 7E E5 00 00"));
+        assert_eq!(read(&kioxia, json!("Kioxia / Toshiba"), json!(1), json!("TLC"))["ok"], json!(false));
     }
 
     #[test]
@@ -1090,7 +1196,7 @@ mod tests {
         assert_eq!((&r["channels"], &r["ces_per_channel"], &r["dies_per_ce"], &r["derived_die_count"]), (&json!(8), &json!(4), &json!(1), &json!(32)));
         assert_eq!(
             r["settings"],
-            json!({"layoutPage": true, "dramless": false, "cpuMHz": 900, "flashMTs": 1400, "nandMaker": "Micron", "nandFamily": "B47R, 176 layers, 512 Gb dies",
+            json!({"layoutPage": true, "dramless": false, "cpuMHz": 900, "flashMTs": 1400, "nandMaker": "Micron", "nandFamily": "B47R, 176 layers, 512 Gb dies", "nandFamilyNote": null,
                 "cellType": "TLC", "blocksPerCe": 2208, "pagesPerBlock": 2112, "planesPerDie": null, "cycleLimit": 2000,
                 "dramType": "DDR4", "dramSizeMB": 1024, "dramMHz": 1200, "hostMemoryMB": null})
         );
@@ -1103,6 +1209,11 @@ mod tests {
     #[ignore = "needs a saved information page"]
     fn ps_system_prints_a_saved_page() {
         let page = std::fs::read(std::env::var("SSID_PS_PAGE").expect("SSID_PS_PAGE")).expect("page");
-        println!("{}", serde_json::to_string_pretty(&dispatch_value(json!({"op": "ps_system", "page": page}))).unwrap());
+        let read = dispatch_value(json!({"op": "ps_system", "page": page}));
+        println!("{}", serde_json::to_string_pretty(&read).unwrap());
+        if let Ok(path) = std::env::var("SSID_PS_ID_PAGE") {
+            let page = std::fs::read(path).expect("flash ID page");
+            println!("flash ID {}", dispatch_value(json!({"op": "ps_flash_id", "page": page, "nandMaker": read["settings"]["nandMaker"], "cellType": read["settings"]["cellType"], "diesPerCe": read["dies_per_ce"]})));
+        }
     }
 }

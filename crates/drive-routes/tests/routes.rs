@@ -344,6 +344,10 @@ fn a_chip_is_known_by_its_number_or_by_its_descriptors() {
     assert_eq!((chip((0x152D, 0x0583), Some(0x0205)), chip((0x0BDA, 0x9221), None), chip((0x174C, 0x2365), None), chip((0x152D, 0x0586), None)), (None, None, None, None));
     assert_eq!(chip((0x4791, 0x2065), None), None);
     assert_eq!(bridge::chip(&Driver { usb: Some((0x4791, 0x2065)), asmedia_layout: true, ..driver("UASPStor") }), Some(Chip::Asmedia));
+    // A SATA adapter takes no NVMe commands, but its maker is known all the same.
+    let maker = |usb, revision| bridge::maker(&Driver { usb: Some(usb), usb_revision: revision, ..driver("UASPStor") });
+    assert_eq!([maker((0x152D, 0x0578), None), maker((0x152D, 0x0583), Some(0x0205)), maker((0x174C, 0x55AA), None), maker((0x0781, 0x55AE), None)], [Some("JMicron"), Some("JMicron"), Some("ASMedia"), Some("ASMedia")]);
+    assert_eq!((maker((0x1234, 0x5678), None), bridge::maker(&driver("stornvme"))), (None, None));
 
     let (configuration, capabilities) = (page!("asm2364-configuration"), page!("asm2364-capabilities"));
     assert!(bridge::asmedia_layout(&configuration, &capabilities));

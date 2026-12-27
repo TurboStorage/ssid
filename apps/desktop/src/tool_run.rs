@@ -29,7 +29,7 @@ const fn single(key: &'static str, exe: &'static str, buses: &'static [&'static 
     RunTool { key, exe, libraries: &[], saves_identify: false, buses }
 }
 
-const RUN_TOOLS: [RunTool; 12] = [
+const RUN_TOOLS: [RunTool; 11] = [
     RunTool {
         key: "phison_nvme_flash_id2",
         exe: "phison_nvme_flash_id2.exe",
@@ -43,7 +43,6 @@ const RUN_TOOLS: [RunTool; 12] = [
     single("innogrit_nvme_flash_id", "innogrit_nvme_flash_id.exe", NVME),
     single("tenafe_nvme_flash_id", "tenafe_nvme_flash_id.exe", NVME),
     single("mv1160_flash_id", "mv1160_flash_id.exe", NVME),
-    single("phison_flash_id", "phison_flash_id.exe", SATA),
     single("rtl_flash_id", "rtl_flash_id.exe", SATA),
     single("jm_id", "jm_id.exe", SATA),
     single("phison_usb_pssd_flash_id", "phison_usb_pssd_flash_id.exe", USB),
@@ -62,13 +61,6 @@ pub(crate) fn find(key: &str) -> Option<&'static RunTool> {
 impl RunTool {
     pub(crate) fn reads(&self, bus: &str) -> bool {
         self.buses.iter().any(|known| known.eq_ignore_ascii_case(bus))
-    }
-
-    /// The SATA tool unlocks an S11 controller before it reads. SSID starts it only when the firmware names another
-    /// Phison controller: S5F, S8F, S9F or SAF (S10). A USB adapter can hide the name, and then the drive could be an S11.
-    pub(crate) fn suits(&self, firmware: &str) -> bool {
-        let firmware = firmware.trim().to_ascii_uppercase();
-        self.key != "phison_flash_id" || ["S5F", "S8F", "S9F", "SAF"].iter().any(|start| firmware.starts_with(start))
     }
 
     fn programs(&self) -> impl Iterator<Item = &'static str> {
@@ -324,15 +316,11 @@ mod tests {
     fn each_tool_reads_only_its_own_connections() {
         let reads = |key: &str, bus: &str| find(key).unwrap().reads(bus);
         assert!(reads("smi_nvme_flash_id", "NVMe") && !reads("smi_nvme_flash_id", "USB"));
-        assert!(reads("phison_flash_id", "SATA") && reads("phison_flash_id", "USB") && !reads("phison_flash_id", "NVMe"));
         assert!(reads("smi_pssd_flash_id", "USB") && !reads("smi_pssd_flash_id", "SATA"));
         assert!(reads("jm_id", "SATA") && reads("jm_id", "USB") && !reads("jm_id", "NVMe"));
         assert!(find("jm_fid").is_none(), "it loads a program into the drive");
         assert!(find("mv1120_flash_id").is_none(), "it unlocks the drive");
-        let sata = find("phison_flash_id").unwrap();
-        assert!(sata.suits("SAFM01.3") && sata.suits("S9FM02.1") && !sata.suits("SBFM61.2") && !sata.suits(" sbfk71e0"));
-        assert!(!sata.suits("") && !sata.suits("0"), "a USB adapter can hide an S11");
-        assert!(find("jm_id").unwrap().suits("SBFM61.2"));
+        for key in ["phison_flash_id", "phison_s12_flash_id", "smi_flash_id"] { assert!(find(key).is_none(), "it writes its requests to a sector"); }
     }
 
     #[test]

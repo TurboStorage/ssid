@@ -99,7 +99,7 @@ fn words(command: &str, options: &[String]) -> Result<Admin, Refusal> {
         }
         "admin-passthru" => {
             let opcode = need("opcode")?;
-            // Silicon Motion's page read, and the two steps of Phison's.
+            // Silicon Motion's page read, the fixed request and the two page reads of Phison's.
             if ![0xC2, 0xD0, 0xD2].contains(&opcode) {
                 return Err(Refusal::NotARead);
             }
@@ -113,7 +113,7 @@ fn words(command: &str, options: &[String]) -> Result<Admin, Refusal> {
             let known = match admin.opcode {
                 0xC2 => [(0x40, 2048), (0x41, 4096), (0x48, 4096), (0x59, 32768), (0x141, 4096)].iter().any(|(page, length)| admin.length == *length && sent == [length / 4, 0, *page, u32::from(*page == 0x40), 0, 0]),
                 0xD0 => admin.length == 512 && sent == [0, 0, 0, 0xFAEF_FE6F, 0, 0xD291_0000],
-                _ => admin.length == 4096 && sent == [1024, 0, 0x80, 0, 0, 0x0972_0000],
+                _ => admin.length == 4096 && [[1024, 0, 0x80, 0, 0, 0x0972_0000], [1024, 0, 0x2FF, 0xC4, 0, 0xC9D5_0000]].contains(&sent),
             };
             if !known || admin.nsid != 0 {
                 return Err(Refusal::NotARead);
@@ -172,7 +172,7 @@ pub fn cli_on_tape(command: &str, options: &[String]) -> Option<Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phison::{linux_ps_options, ps_steps};
+    use crate::phison::{linux_ps_options, ps_steps, PsPage};
 
     fn options(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
@@ -220,8 +220,9 @@ mod tests {
             assert_eq!((u32::from(admin.opcode), admin.nsid, admin.cdw10, admin.cdw11, admin.cdw12, admin.cdw13, admin.cdw14, admin.cdw15), (at(0x50), at(0x54), at(0x78), at(0x7C), at(0x80), at(0x84), at(0x88), at(0x8C)));
             assert_eq!((admin.length as usize, admin.timeout_ms), (length, 10_000));
         }
-        let steps = ps_steps();
-        for (options, (step, length)) in linux_ps_options().iter().zip([(&steps[0], 512), (&steps[3], 4096)]) {
+        let (steps, id) = (ps_steps(PsPage::Information), ps_steps(PsPage::FlashId));
+        let options = [linux_ps_options(PsPage::Information), linux_ps_options(PsPage::FlashId)];
+        for (options, (step, length)) in options.iter().flatten().zip([(&steps[0], 512), (&steps[3], 4096), (&id[0], 512), (&id[3], 4096)]) {
             let (admin, block) = (words("admin-passthru", options).unwrap(), step.send.as_ref().unwrap());
             let at = |offset: usize| crate::read_u32_le(block, offset).unwrap();
             assert_eq!((admin.opcode, admin.cdw10, admin.cdw11, admin.cdw12, admin.cdw13, admin.cdw14, admin.cdw15), (block[0], at(40), at(44), at(48), at(52), at(56), at(60)));

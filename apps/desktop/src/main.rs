@@ -10,6 +10,7 @@ mod fetch;
 mod folder;
 mod keys;
 mod local;
+mod makers;
 mod phison;
 mod press;
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -151,6 +152,7 @@ $disks = @($enumerated | ForEach-Object {
         boot = [bool]$disk.IsBoot
         system = [bool]$disk.IsSystem
         serialReported = -not [string]::IsNullOrWhiteSpace($disk.SerialNumber)
+        privateSerial = [string]$disk.SerialNumber
         privateId = $(if ([string]$disk.UniqueId) { ('{0} {1}' -f $disk.UniqueId, $cimDisk.PNPDeviceID).Trim() } else { '' })
     }
 })
@@ -224,8 +226,12 @@ struct CachedIdentity {
     size_bytes: i64,
     drive_letters: Vec<String>,
     private_id: String,
+    /// The serial number the system lists. It never goes to the window.
+    private_serial: String,
     /// The NVMe drive inside a USB adapter that passes complete NVMe commands.
     inner: Option<InnerDrive>,
+    /// The maker of the chip in the USB adapter, when its USB number tells.
+    adapter: Option<&'static str>,
     /// Windows' own answers about the disk when it was listed. With it one direct question confirms the drive.
     seal: Option<drive_routes::Seal>,
 }
@@ -286,6 +292,12 @@ struct IdentifyInfo {
 }
 
 static TOKEN_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The number of a new list. On Linux the window and its helper both make lists, and a helper can be started again, so the number of
+/// the process is in it. Otherwise the same token could mean one drive in one of them and another drive in the other.
+fn next_generation() -> u64 {
+    u64::from(std::process::id()) << 32 | (TOKEN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1) & 0xFFFF_FFFF
+}
 static READ_LOCK: Mutex<()> = Mutex::new(());
 
 fn token_cache() -> &'static Mutex<HashMap<String, CachedIdentity>> {
@@ -710,6 +722,7 @@ fn run_fixed_inventory_raw() -> Result<Value, String> {
             "currentLinkWidth": current_link_width,
             "maxLinkWidth": max_link_width,
             "serialReported": !serial_raw.is_empty(),
+            "privateSerial": serial_raw.clone(),
             "privateId": match unique { Some(unique) => format!("{unique} {serial_raw}"), None => serial_raw },
             "linuxDevice": name,
             "encryptedVolumes": parts.encrypted,
@@ -813,7 +826,9 @@ fn candidate_identity(
         size_bytes,
         drive_letters: row_letters(row),
         private_id,
+        private_serial: row_str(row, "privateSerial").unwrap_or_default(),
         inner: None,
+        adapter: None,
         seal: None,
     })
 }
@@ -840,6 +855,7 @@ fn prepare_inventory(mut inventory: Value, generation: u64) -> (Value, HashMap<S
             let candidate = candidate_identity(row, &private_counts, &disk_number_counts);
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("privateId");
+                obj.remove("privateSerial");
             }
             if let Some(identity) = candidate {
                 // Only an NVMe drive gets a controller token. The others can only be read by a VLO tool.
@@ -872,6 +888,9 @@ fn add_drive_facts(inventory: &mut Value, issued: &mut HashMap<String, CachedIde
             continue;
         };
         describe_driver(row, &drive.driver);
+        if let Some(identity) = ["controllerToken", "runToken"].into_iter().find_map(|key| row_str(row, key)).and_then(|token| issued.get_mut(&token)) {
+            identity.adapter = drive_routes::bridge::maker(&drive.driver);
+        }
         describe_cable(row, drive.cable());
         describe_filters(row, drive.filters());
         if on_sata(row, &drive.driver) {
@@ -938,6 +957,9 @@ fn add_drive_facts(inventory: &mut Value, issued: &mut HashMap<String, CachedIde
     for row in inventory.get_mut("disks").and_then(Value::as_array_mut).into_iter().flatten() {
         let Some(drive) = row_str(row, "linuxDevice").and_then(|name| Drive::open(&format!("/dev/{name}")).ok()) else { continue };
         describe_driver(row, &drive.driver);
+        if let Some(identity) = ["controllerToken", "runToken"].into_iter().find_map(|key| row_str(row, key)).and_then(|token| issued.get_mut(&token)) {
+            identity.adapter = drive_routes::bridge::maker(&drive.driver);
+        }
         describe_cable(row, drive.cable());
         describe_filters(row, drive.filters());
         if row["bus"] == "NVMe" {
@@ -1080,7 +1102,7 @@ fn live_inventory_internal() -> Result<Value, String> {
     #[cfg(windows)]
     let before = drive_routes::seals();
     let raw = run_fixed_inventory_raw()?;
-    let generation = TOKEN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = next_generation();
     #[cfg_attr(all(not(windows), not(target_os = "linux")), allow(unused_mut))]
     let (mut sanitized, mut issued) = prepare_inventory(raw, generation);
     #[cfg(windows)]
@@ -1686,8 +1708,8 @@ fn spti_request(cdb: &[u8], send: Option<&[u8]>, length: usize) -> (Vec<u8>, usi
     }
     (buf, data_off)
 }
-/// The last look at a security request before Windows sends it. Only two standard questions and the six steps of the
-/// Phison page read get through. Every word is written out here again, apart from where the request is built, so that a change
+/// The last look at a security request before Windows sends it. Only two standard questions and the steps of the two
+/// Phison page reads get through. Every word is written out here again, apart from where the request is built, so that a change
 /// in one place alone is refused. The same opcode with other words could be something else than a read.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn known_security_request(buf: &[u8], data_off: usize) -> bool {
@@ -1702,6 +1724,7 @@ fn known_security_request(buf: &[u8], data_off: usize) -> bool {
         (0, 0xB5, 0xFE, 0x00C0, 64) => [
             [0xD0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFAEF_FE6F, 0, 0xD291_0000],
             [0xD2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x400, 0, 0x80, 0, 0, 0x0972_0000],
+            [0xD2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x400, 0, 0x2FF, 0xC4, 0, 0xC9D5_0000],
         ].iter().any(|known| words == known),
         (0, 0xB5, 0xFE, 0x00C1, 512) => data.iter().all(|byte| *byte == 0),
         _ => false,
@@ -1972,9 +1995,12 @@ fn read_on_press(token: &str, ask: press::Ask) -> Result<Value, String> {
     {
         let told = match (page_read_for(&identity), ask) {
             (Some(PageRead::Phison), press::Ask::Layout) => phison::read_layout(&identity, pressed)?,
+            (Some(PageRead::Phison), press::Ask::FlashId) => phison::read_flash_id(&identity, pressed)?,
             _ => return Err("SSID has no such read for this drive.".to_string()),
         };
-        press::remember(&identity.itself(), &told, captured_at_unix_seconds());
+        // The layout can bring the offer of the next read.
+        press::keep(token, &told);
+        press::remember(&identity.itself(), ask, &told, captured_at_unix_seconds());
         Ok(told)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1987,16 +2013,16 @@ fn read_on_press(token: &str, ask: press::Ask) -> Result<Value, String> {
 fn press_for_window(token: &str, ask: press::Ask) -> Result<Value, String> {
     match with_rights(ask.name(), token) {
         #[cfg(target_os = "linux")]
-        Some(answer) => press_of_helper(token, answer),
+        Some(answer) => press_of_helper(token, ask, answer),
         _ => read_on_press(token, ask),
     }
 }
 
 /// The helper can be gone before the next check, so the window keeps that something went out.
 #[cfg(target_os = "linux")]
-fn press_of_helper(token: &str, answer: Result<Value, String>) -> Result<Value, String> {
+fn press_of_helper(token: &str, ask: press::Ask, answer: Result<Value, String>) -> Result<Value, String> {
     if let Some(drive) = press::drive_behind(token) {
-        press::heard(&drive, &answer, captured_at_unix_seconds());
+        press::heard(&drive, ask, &answer, captured_at_unix_seconds());
     }
     answer
 }
@@ -3091,7 +3117,8 @@ fn check_controller(token: &str) -> Result<(Value, Vec<u8>), String> {
     let smi_components = {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            let read = press::with_earlier(&identity.itself(), mark_rebranded(read_smi_components(&identity), &identity.pci_controller));
+            let read = mark_rebranded(read_smi_components(&identity), &identity.pci_controller);
+            let read = press::with_earlier(&identity.itself(), read);
             press::keep(token, &read);
             read
         }
@@ -3276,7 +3303,7 @@ async fn ssid_capture_controller(
                 let text = |key: &str| row_str(&row, key).unwrap_or_default();
                 let identity = CachedIdentity {
                     disk_number: 0, model: text("model"), firmware: text("firmware"), pci_controller: text("pciController"), bus: text("bus"),
-                    size_bytes: row["sizeBytes"].as_i64().unwrap_or(0), drive_letters: Vec::new(), private_id: String::new(), inner: None, seal: None,
+                    size_bytes: row["sizeBytes"].as_i64().unwrap_or(0), drive_letters: Vec::new(), private_id: String::new(), private_serial: String::new(), inner: None, adapter: None, seal: None,
                 };
                 (identity, parse_identify(&payload)?, payload)
             }
@@ -4107,7 +4134,7 @@ fn run_tool_on_drive(app: &tauri::AppHandle, token: &str, key: &str) -> Result<V
         let cache = token_cache().lock().map_err(|_| "Controller read is unavailable.".to_string())?;
         cache.get(token).cloned().ok_or("The drive list changed. Refresh drives and try again.")?
     };
-    if !tool.reads(&identity.bus) || !tool.suits(&identity.firmware) { return Err("This tool is not used on this kind of drive.".to_string()); }
+    if !tool.reads(&identity.bus) { return Err("This tool is not used on this kind of drive.".to_string()); }
     let base = app.path().app_local_data_dir().map_err(|_| "app data unavailable".to_string())?;
     let tools = ssid_tools_ensure_vlo_dir(&base)?;
     let catalog = ssid_tools_catalog();
@@ -4457,6 +4484,10 @@ fn main() {
             ssid_ten_seconds,
             ssid_read_controller,
             ssid_read_on_press,
+            makers::ssid_maker_reads,
+            makers::ssid_maker_read,
+            makers::ssid_save_maker_pages,
+            makers::ssid_describe_file,
             ssid_check_progress,
             ssid_capture_controller,
             ssid_capture_inventory,
@@ -4513,7 +4544,7 @@ mod tests {
             "diskNumber": 2, "model": "TEST NVME", "firmware": "FW1",
             "pciController": "1D97:144D", "health": "Healthy", "bus": bus,
             "sizeBytes": 1024, "driveLetters": ["C"], "boot": false,
-            "system": false, "serialReported": false, "privateId": private_id
+            "system": false, "serialReported": false, "privateId": private_id, "privateSerial": "MADEUPSERIAL1"
         })
     }
     fn row_with_number(private_id: &str, bus: &str, disk_number: u64) -> Value {
@@ -4843,7 +4874,7 @@ mod tests {
         let (_, issued) = prepare_inventory(json!({"disks": [enclosure_row()]}), 3);
         let mut identity = issued.into_values().next().unwrap();
         assert_eq!(page_read_for(&identity), None);
-        for (vendor, read) in [(0x1987u16, Some(PageRead::Phison)), (0x126F, Some(PageRead::SiliconMotion)), (0x144D, None), (0x2646, None)] {
+        for (vendor, read) in [(0x1987u16, Some(PageRead::Phison)), (0x126F, Some(PageRead::SiliconMotion)), (0x1DBE, None), (0x144D, None), (0x2646, None)] {
             let mut page = page!("rtl9210-identify");
             page[..2].copy_from_slice(&vendor.to_le_bytes());
             identity.inner = Some(InnerDrive::new(&page, String::new()));
@@ -4978,6 +5009,12 @@ mod tests {
         assert_eq!(asked.get(), 3);
     }
     #[test]
+    fn two_programs_never_give_the_same_name_to_a_drive() {
+        let (one, two) = (next_generation(), next_generation());
+        assert!(two > one && one >> 32 == u64::from(std::process::id()) && two >> 32 == one >> 32);
+    }
+
+    #[test]
     fn inventory_tokens_duplicates_buses_and_redaction() {
         let inventory = json!({ "disks": [
             row_with_number("dup", "NVMe", 0),
@@ -4988,7 +5025,7 @@ mod tests {
         ]});
         let (sanitized, cache) = prepare_inventory(inventory, 3);
         let text = sanitized.to_string();
-        assert!(!text.contains("privateId"));
+        assert!(!text.contains("privateId") && !text.contains("privateSerial") && !text.contains("MADEUPSERIAL1"));
         for secret in ["dup", "sata-id", "usb-id", "good"] {
             assert!(!text.contains(secret));
         }
@@ -5114,8 +5151,8 @@ mod tests {
     #[test]
     fn only_known_security_requests_pass_the_last_check() {
         let known = |cdb: &[u8], send: Option<&[u8]>, length: usize| { let (buf, data_off) = spti_request(cdb, send, length); known_security_request(&buf, data_off) };
-        let steps = ps_steps();
-        for step in &steps {
+        let (steps, id) = (ps_steps(PsPage::Information), ps_steps(PsPage::FlashId));
+        for step in steps.iter().chain(&id) {
             assert!(known(&step.cdb, step.send.as_deref(), step.length));
         }
         assert!(known(&security_in_cdb(0, 0, 512), None, 512) && known(&security_in_cdb(1, 1, 2048), None, 2048));
@@ -5123,7 +5160,7 @@ mod tests {
             assert!(!known(&security_in_cdb(protocol, spsp, length), None, usize::from(length)), "{protocol} {spsp} {length}");
         }
         // One changed byte anywhere in either command block, in the zeros or in the SCSI command is refused.
-        for step in [&steps[0], &steps[3], &steps[1]] {
+        for step in [&steps[0], &steps[3], &steps[1], &id[3]] {
             let sent = step.send.as_ref().unwrap();
             for at in 0..sent.len() {
                 let mut other = sent.clone();
@@ -5143,6 +5180,14 @@ mod tests {
         let sum = other.iter().fold(0u16, |sum, byte| (0..8).fold(sum ^ u16::from(*byte) << 8, |sum, _| if sum & 0x8000 != 0 { sum << 1 ^ 0x1021 } else { sum << 1 }));
         other[62..].copy_from_slice(&sum.to_be_bytes());
         assert!(!known(&steps[0].cdb, Some(&other), 64));
+        // The other pages of the same kind, with their right check values, and the ID page from another place.
+        for (page, offset, sum) in [(0xC5u32, 0u32, [0xD6, 0xBC]), (0xC6, 0, [0xD3, 0x23]), (0xFFC0, 0, [0x61, 0x16]), (0xC4, 0x1000, [0xD5, 0xC9])] {
+            let mut other = id[3].send.clone().unwrap();
+            other[52..56].copy_from_slice(&page.to_le_bytes());
+            other[56..60].copy_from_slice(&offset.to_le_bytes());
+            other[62..].copy_from_slice(&sum);
+            assert!(!known(&id[3].cdb, Some(&other), 64), "{page:X} {offset:X}");
+        }
         let (mut buf, data_off) = spti_request(&steps[0].cdb, steps[0].send.as_deref(), 64);
         buf[8] = 1;
         assert!(!known_security_request(&buf, data_off), "the direction belongs to it");
@@ -5166,7 +5211,7 @@ mod tests {
 
     #[test]
     fn ps_information_page_steps_match_the_recorded_requests() {
-        let steps = ps_steps();
+        let steps = ps_steps(PsPage::Information);
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(steps.iter().map(|s| hex(&s.cdb)).collect::<Vec<_>>(), [
             "b5fe00c00000000000400000", "b5fe00c10000000002000000", "a2fe00c30000000000100000",
@@ -5199,12 +5244,12 @@ mod tests {
         for (sub_function, length) in [(0x40, 4096), (0x52, 4096), (0x53, 4096), (0x5B, 4096), (0x58, 4096)] {
             assert!(linux_smi_options(sub_function, length).is_err(), "{sub_function:#x}");
         }
-        let [request, read] = linux_ps_options();
+        let [request, read] = linux_ps_options(PsPage::Information);
         assert_eq!(request, ["--opcode=0xd0", "--cdw13=0xfaeffe6f", "--data-len=512", "--timeout=8000", "--write", "--input-file=/dev/zero", "--cdw15=0xd2910000"]);
         assert_eq!(read, ["--opcode=0xd2", "--cdw10=1024", "--cdw12=0x80", "--data-len=4096", "--timeout=8000", "--read", "--cdw15=0x09720000"]);
         // Every number is a field of the command blocks Windows sends, so the two can never drift apart.
-        let steps = ps_steps();
-        for (options, step) in linux_ps_options().iter().zip([&steps[0], &steps[3]]) {
+        let steps = ps_steps(PsPage::Information);
+        for (options, step) in linux_ps_options(PsPage::Information).iter().zip([&steps[0], &steps[3]]) {
             let block = step.send.as_ref().unwrap();
             let given = |name: &str| options.iter().find_map(|item| item.strip_prefix(&format!("--{name}="))).map_or(0, |text| {
                 text.strip_prefix("0x").map_or_else(|| text.parse().unwrap(), |hex| u32::from_str_radix(hex, 16).unwrap())
@@ -5250,7 +5295,7 @@ mod tests {
         {
             let run = |fail: usize, done: [u8; 2], length: usize| {
                 let mut sent = 0;
-                let read = ps_run(|step| {
+                let read = ps_run(PsPage::FlashId, |step| {
                     sent += 1;
                     if sent == fail { return Err("Timed out.".to_string()); }
                     let mut end = vec![0u8; 16];
@@ -5274,7 +5319,7 @@ mod tests {
     fn a_pair_is_sent_once() {
         let run = |fail: usize, length: usize| {
             let mut sent = Vec::new();
-            let read = ps_pair(linux_ps_options(), |options| { sent.push(options[0].clone()); if sent.len() == fail { Err("Timed out.".to_string()) } else { Ok(vec![7; length]) } });
+            let read = ps_pair(linux_ps_options(PsPage::FlashId), |options| { sent.push(options[0].clone()); if sent.len() == fail { Err("Timed out.".to_string()) } else { Ok(vec![7; length]) } });
             (sent, read)
         };
         assert_eq!(run(0, 4096), (vec!["--opcode=0xd0".to_string(), "--opcode=0xd2".to_string()], Ok(vec![7; 4096])));
@@ -5285,7 +5330,7 @@ mod tests {
 
     #[test]
     fn a_controller_with_another_serial_number_is_another_drive() {
-        let mut identity = CachedIdentity { disk_number: 1, model: String::new(), firmware: String::new(), pci_controller: String::new(), bus: "NVMe".into(), size_bytes: 1, drive_letters: vec![], private_id: String::new(), inner: None, seal: None };
+        let mut identity = CachedIdentity { disk_number: 1, model: String::new(), firmware: String::new(), pci_controller: String::new(), bus: "NVMe".into(), size_bytes: 1, drive_letters: vec![], private_id: String::new(), private_serial: String::new(), inner: None, adapter: None, seal: None };
         let mut page = vec![0u8; 4096];
         page[4..24].copy_from_slice(b"MADE UP-0001        ");
         let info = parse_identify(&page).expect("page");

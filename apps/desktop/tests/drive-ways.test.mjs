@@ -16,7 +16,7 @@ test("each link is named with its speed and lanes", () => {
   assert.equal(Ways.cable(thunderbolt(null, null)), "Thunderbolt 3, plugged into Thunderbolt 4 or USB4. Windows does not tell the speed of this cable.");
   assert.equal(Ways.cable({ bus: "NVMe", ...gen3 }), "");
   assert.equal(Ways.inside(thunderbolt(null, null)), "PCIe 3.0 x4 now, PCIe 4.0 x4 at most");
-  assert.equal(Ways.inside(usb(10000, 1, "USB 3.2 Gen 2")), "Not told. The USB adapter hides the drive's own link.");
+  assert.equal(Ways.inside(usb(10000, 1, "USB 3.2 Gen 2")), "Not reported. The USB adapter hides the drive's own link.");
 });
 
 test("the slowest known link is the limit, and a link that is not told is said so", () => {
@@ -110,6 +110,50 @@ test("both drivers are named with version and maker", () => {
   const linux = { driver: { short: "nvme", path: "NVMe.", service: "nvme", version: "kernel 6.18", maker: "Linux kernel", disk: { service: "nvme", version: "kernel 6.18", maker: "Linux kernel" } } };
   assert.equal(Ways.driver(linux).detail, "Controller: nvme kernel 6.18, Linux kernel. It serves the disk too.");
   assert.equal(Ways.driver({}).name, "Not known");
+});
+
+test("a drive whose flash a check does not read is shown the reads there are", () => {
+  assert.match(Ways.noFlashYet({ pciController: "8086:0975" }, true), /^The Flash tab has a read made for this controller/);
+  assert.match(Ways.noFlashYet({ pciController: "144D:A80A" }, false), /^SSID has no read made for this controller/);
+  assert.match(Ways.noFlashYet({ pciController: "144D:A80A" }, undefined), /^The Flash tab shows the reads there are/);
+  assert.match(Ways.noFlashYet({ pciController: "15B7:5030" }, false), /^No read is known/);
+});
+
+test("a link the system does not name is not one that runs at its best", () => {
+  assert.equal(Ways.linkShown({ currentLinkSpeed: 3 }), true);
+  assert.equal(Ways.linkShown({ currentLinkSpeed: "4" }), true);
+  for (const speed of [undefined, null, 0, "Unknown", ""]) assert.equal(Ways.linkShown({ currentLinkSpeed: speed }), false);
+});
+
+test("an open flash value says whether the check asked for it", () => {
+  const word = (smiComponents) => Ways.flashMissing({ smiComponents });
+  assert.equal(Ways.flashMissing(undefined), "Not checked");
+  assert.equal(word(null), "Not in the check");
+  assert.equal(word({ status: "live" }), "Not reported");
+  assert.equal(word({ status: "unknown-page" }), "Not known");
+  for (const status of ["offer", "unavailable"]) assert.equal(word({ status }), "Not read");
+});
+
+test("the bar counts only drives whose flash came back", () => {
+  const drives = [
+    [{ controllerToken: "a" }, { result: { smiComponents: null } }],
+    [{ controllerToken: "b" }, { result: { smiComponents: { status: "unavailable", reason: "administrator-required" } } }],
+    [{ controllerToken: "c" }, { result: { smiComponents: { status: "unavailable", reason: "The drive refused this command." } } }],
+    [{ controllerToken: "d" }, { result: { smiComponents: { status: "unknown-page" } } }],
+    [{ controllerToken: "e" }, { result: { smiComponents: { status: "offer", flashId: { offer: true } } } }],
+    [{ controllerToken: "f" }, {}],
+    [{ bus: "USB" }, {}],
+  ];
+  const count = (list) => Ways.flashCount(list.map(([disk]) => disk), (disk) => list.find(([one]) => one === disk)[1]);
+  assert.equal(count(drives.slice(0, 1)), "0 of 1", "a check that did not ask for the flash");
+  assert.equal(count(drives), "0 of 6");
+  drives.push([{ controllerToken: "g" }, { result: { smiComponents: { status: "live" } } }]);
+  assert.equal(count(drives), "1 of 7", "the check read it");
+  drives.push([{ controllerToken: "h" }, { result: { smiComponents: { status: "offer", flashId: { ok: true } } } }]);
+  assert.equal(count(drives), "2 of 8", "a button of the page read it");
+  drives.push([{ runToken: "i" }, { byMaker: true }], [{ controllerToken: "j" }, { result: { smiComponents: null }, byMaker: true }]);
+  assert.equal(count(drives), "4 of 10", "a maker's read found it");
+  assert.equal(count([]), "0 of 0");
 });
 
 test("a controller nobody has a flash read for is not sent to a tool", () => {

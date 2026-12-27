@@ -102,7 +102,13 @@ fn made(place: Place, pci: &str) -> Made {
             (0x02, 5) => [1u8, 0, 0, 0].repeat(1024),
             (0x82, _) if entry[43] == 0 => [&[0, 0, 0, 0, 0, 0, 0, 2, 0, 1][..], &[0; 502]].concat(),
             (0x82, _) => page!("980pro-tcg"),
-            (PAGE, _) => e18_page(),
+            (PAGE, _) if word(48) == 0x80 => e18_page(),
+            (PAGE, _) => {
+                let mut page = vec![0u8; 4096];
+                page[..4].copy_from_slice(&[0x49, 0x44, 1, 0]);
+                page[0xEA0..0xEA6].copy_from_slice(&[0x2C, 0xC3, 0x08, 0x32, 0xEA, 0x30]);
+                page
+            }
             _ => vec![0; 4096],
         }))
     };
@@ -179,7 +185,7 @@ fn nothing_but_the_button_sends_phisons_request() {
             let result = check(&token);
             // The check went all the way: its last logs and settings are there.
             assert_eq!((&result["ok"], &result["nvmeLogs"]["smart"]["ok"], &result["nvmeDetail"]["ok"]), (&json!(true), &json!(true), &json!(true)), "{told}");
-            assert_eq!(&result["smiComponents"]["status"], &json!("offer"), "{told}");
+            assert_eq!((&result["smiComponents"]["status"], &result["smiComponents"]["flashId"]), (&json!("offer"), &json!({"ok": false, "offer": true})), "{told}");
             let out = drive.out();
             assert_eq!((out.fixed, out.makers), (0, vec![]), "{told}: a check");
             for opcode in [0x02, 0x06, 0x0A, 0x82] {
@@ -204,6 +210,8 @@ fn one_press_sends_the_request_once_and_only_for_its_own_read() {
         nothing("a press before any check", read_on_press(&token, Ask::Layout));
         check(&token);
         drive.out();
+        nothing("the flash ID before the layout", read_on_press(&token, Ask::FlashId));
+
         let layout = press_button(&token, Ask::Layout).expect("layout");
         assert_eq!((&layout["status"], &layout["components"]["controller"]), (&json!("live"), &json!("PS5018-E18")), "{told} {layout}");
         assert_eq!(layout["components"]["experimental"] == true, pci == "2646:5013", "{told}: a brand's own number was never tested");
@@ -211,9 +219,20 @@ fn one_press_sends_the_request_once_and_only_for_its_own_read() {
         assert_eq!((out.fixed, out.makers), (1, vec![REQUEST, PAGE]), "{told}: one press");
         nothing("the same button twice", press_button(&token, Ask::Layout));
 
+        if place == Place::Slot {
+            assert_eq!(layout["flashId"], json!({"ok": false, "offer": true, "tried": cfg!(target_os = "linux") && pci == "1987:5018"}), "{told}");
+            let id = press_button(&token, Ask::FlashId).expect("flash ID");
+            assert_eq!((&id["hex"], id["experimental"] == true, &id["name"]), (&json!("2C C3 08 32 EA 30 00 00"), !(cfg!(target_os = "linux") && pci == "1987:5018"), &json!("B47R, 176 layers, 512 Gb dies")), "{told}");
+            let out = drive.out();
+            assert_eq!((out.fixed, out.makers), (1, vec![REQUEST, PAGE]), "{told}: one press of the second button");
+        } else {
+            assert!(layout["flashId"]["error"].is_string(), "{told}");
+        }
+        nothing("the second button once more", read_on_press(&token, Ask::FlashId));
         // The next check asks for nothing of it again and still knows it. A new list knows none of the old names.
         let kept = check(&token);
         assert_eq!((&kept["smiComponents"]["components"], &kept["smiComponents"]["readAt"]), (&layout["components"], &layout["readAt"]), "{told}");
+        assert_eq!(kept["smiComponents"]["flashId"]["ok"] == true, place == Place::Slot, "{told}");
         let out = drive.out();
         assert_eq!((out.fixed, out.makers), (0, vec![]), "{told}: a check after the presses");
         let new = drive.list();
@@ -242,9 +261,9 @@ fn a_refused_request_is_not_followed_by_the_read_and_not_repeated() {
             assert_eq!((out.fixed, out.makers), (1, makers), "{place:?} {pci} refuses {refused:02X}h");
             assert!(press_button(&token, Ask::Layout).is_err() && drive.out().fixed == 0, "a new check comes first");
             let again = check(&token);
-            assert!(again["smiComponents"]["status"] == "offer" && again["smiComponents"]["askedAt"].is_u64(), "the next offer says that it was sent already: {again}");
+            assert!(again["smiComponents"]["status"] == "offer" && again["smiComponents"]["flashId"]["askedAt"].is_u64(), "the next offer says that it was sent already: {again}");
             let again = check(&drive.list());
-            assert!(again["smiComponents"]["askedAt"].is_u64(), "also after a refresh of the list: {again}");
+            assert!(again["smiComponents"]["flashId"]["askedAt"].is_u64(), "also after a refresh of the list: {again}");
             assert_eq!(drive.out().fixed, 0);
         }
     }
@@ -314,15 +333,15 @@ fn a_press_is_not_forgotten_when_the_helper_is_gone() {
     let list = || list_of_helper(linux_helper::answer("list", "").expect("list"))["disks"][0]["controllerToken"].as_str().expect("token").to_string();
     let offered = |token: &str| check_of_helper(token, linux_helper::answer("check", token).expect("check")).expect("check").0["smiComponents"].take();
     let token = list();
-    assert_eq!((&offered(&token)["status"], &offered(&token)["askedAt"]), (&json!("offer"), &Value::Null));
-    let lost = press_of_helper(&token, Err(linux_helper::lost("layout")));
+    assert_eq!((&offered(&token)["status"], &offered(&token)["flashId"]["askedAt"]), (&json!("offer"), &Value::Null));
+    let lost = press_of_helper(&token, Ask::Layout, Err(linux_helper::lost("layout")));
     assert!(lost.is_err_and(|line| line.ends_with(press::SENT)));
     let again = offered(&list());
-    assert!(again["status"] == "offer" && again["askedAt"].is_u64(), "{again}");
+    assert!(again["status"] == "offer" && again["flashId"]["askedAt"].is_u64(), "{again}");
     // A press that never got to the helper's read sent nothing.
     press::forget("made-up drive");
-    assert!(press_of_helper(&token, Err("Check the drive first.".to_string())).is_err());
-    assert_eq!(offered(&list())["askedAt"], Value::Null);
+    assert!(press_of_helper(&token, Ask::Layout, Err("Check the drive first.".to_string())).is_err());
+    assert_eq!(offered(&list())["flashId"]["askedAt"], Value::Null);
     let shown = list_of_helper(linux_helper::answer("list", "").expect("list")).to_string();
     assert!(!shown.contains("made-up drive"), "the list for the page does not say which drive is behind a token: {shown}");
     drop(drive);
@@ -341,9 +360,92 @@ fn through_the_tool_with_the_rights_it_is_the_same() {
     let out = drive.out();
     assert_eq!((out.fixed, out.makers), (0, vec![]));
     assert!([0x02, 0x06, 0x0A, 0x82].iter().all(|opcode| out.all.contains(opcode)));
-    read_on_press(&token, Ask::Layout).expect("read");
-    let out = drive.out();
-    assert_eq!((out.fixed, out.makers), (1, vec![REQUEST, PAGE]));
+    for ask in [Ask::Layout, Ask::FlashId] {
+        read_on_press(&token, ask).expect("read");
+        let out = drive.out();
+        assert_eq!((out.fixed, out.makers), (1, vec![REQUEST, PAGE]));
+    }
+}
+
+/// A press of one maker's read, the way the window sends it.
+fn press_maker(token: &str, id: &str) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    return linux_helper::answer(&format!("{}{id}", makers::ASKED), token);
+    #[cfg(not(target_os = "linux"))]
+    makers::read(token, id)
+}
+
+#[test]
+fn a_makers_read_waits_for_its_button_and_sends_only_its_own_commands() {
+    for pci in ["126F:2262", "1E4B:1202", "1E4B:1602", "144D:A80A", "1987:5018"] {
+        let drive = made(Place::Slot, pci);
+        let token = drive.list();
+        check(&token);
+        assert_eq!(drive.out().makers.iter().filter(|opcode| **opcode != 0xC2).count(), 0, "{pci}: a check");
+        let offers = makers::drive_behind(&token).map(|identity| makers::offers(&identity)).expect("offers");
+        assert_eq!((offers.is_empty(), drive.out().requests), (false, 0), "{pci}: the offers alone");
+        let mut chosen = 0;
+        for recipe in maker_reads::RECIPES {
+            let answer = press_maker(&token, recipe.id);
+            let out = drive.out();
+            if recipe.bus != maker_reads::Bus::Nvme {
+                assert!(answer.is_err() && out.requests == 0, "{pci} {}: {answer:?}", recipe.id);
+                continue;
+            }
+            chosen += 1;
+            let (vendor, device) = valid_pci(pci).expect("numbers");
+            let mut answer = answer.expect("an answer");
+            let own = (recipe.fits)(&maker_reads::Drive { pci: (vendor, device), ..Default::default() });
+            // The made-up drive is the one the computer runs from, so a read that sends data asks too.
+            let asks = !own || recipe.sends_data();
+            assert_eq!(answer["needsYes"] == true, asks, "{pci} {}: {answer}", recipe.id);
+            let mut out = out;
+            if asks {
+                assert!(out.makers.is_empty() && out.all.iter().all(|opcode| *opcode == 0x06), "{pci} {}: before the second yes", recipe.id);
+                answer = press_maker(&token, &format!("{}{}", recipe.id, makers::SURE)).expect("an answer");
+                out = drive.out();
+            }
+            assert_eq!(answer["recipe"], recipe.id);
+            assert!(answer["ok"] == true || answer["error"].as_str().is_some_and(|why| !why.is_empty()), "{answer}");
+            // The program itself asks for the drive's name, before and after.
+            let own = out.all.iter().filter(|opcode| **opcode != 0x06).count() as u64;
+            assert!(own <= answer["commands"].as_u64().expect("a count"), "{pci} {}: {:02X?}", recipe.id, out.all);
+            assert!(out.fixed == 0 || recipe.maker == "Phison", "{pci} {}", recipe.id);
+        }
+        assert!(chosen > 0);
+        assert!(press_maker(&token, "no such read").is_err() && press_maker("no such drive", "maxio-nvme").is_err() && drive.out().requests == 0);
+    }
+}
+
+#[test]
+fn a_makers_read_goes_through_an_adapter_that_passes_complete_commands() {
+    for place in [Place::Realtek, Place::Jmicron] {
+        let drive = made(place, "");
+        let token = drive.list();
+        drive.out();
+        let answer = press_maker(&token, &format!("phison-nvme{}", makers::SURE)).expect("an answer");
+        assert_eq!((&answer["ok"], &answer["commands"]), (&json!(true), &json!(10)), "{answer}");
+        assert_eq!(drive.out().makers, [REQUEST, PAGE].repeat(5));
+        // The adapter itself can be asked with an NVMe drive in it. The reads for USB drives stay away, the drive in it is not one.
+        let mut usb: Vec<_> = makers::drive_behind(&token).map(|identity| makers::offers(&identity)).expect("offers").into_iter().filter(|offer| offer["id"].as_str().is_some_and(|id| id.contains("-usb"))).map(|offer| (offer["id"].to_string(), offer["fits"] == true)).collect();
+        usb.sort();
+        // Not for an adapter that is known to be another maker's.
+        let own: &[&str] = if place == Place::Jmicron { &["jmicron-usb", "jmicron-usb-firmware"] } else { &[] };
+        assert_eq!(usb, own.iter().map(|id| (json!(id).to_string(), true)).collect::<Vec<_>>());
+        assert!(press_maker(&token, &format!("asmedia-usb{}", makers::SURE)).is_err() && drive.out().makers.is_empty());
+    }
+}
+
+#[test]
+fn a_makers_read_sends_another_drive_nothing() {
+    let drive = made(Place::Slot, "126F:2262");
+    let token = drive.list();
+    drive.out();
+    // In a slot under Windows it has another name, on Linux another serial number is enough.
+    another_drive(&mut drive.identify.borrow_mut());
+    if cfg!(windows) { drive.identify.borrow_mut()[24..64].fill(b'Z'); }
+    assert!(press_maker(&token, "silicon-motion-nvme").is_err());
+    assert!(drive.out().makers.is_empty(), "another drive");
 }
 
 /// The command line has no way to a drive at all, and one place in the program makes a press.

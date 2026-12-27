@@ -172,7 +172,7 @@ pub(crate) fn do_vlo_files(request: &Value) -> Value {
     let number = |value: &Value| value.as_u64().unwrap_or(0) as usize;
     let chip_enables = number(&components["channels"]) * number(&components["ces_per_channel"]);
     let dies = number(&components["dies_per_ce"]).max(1);
-    let blocks = number(&components["settings"]["blocksPerCe"]);
+    let blocks = number(&components["settings"][if e18 { "blocksPerCe" } else { "eraseTableBlocks" }]);
     let mut take = |name: &str, length_ok: fn(usize) -> bool| -> Option<&Vec<u8>> {
         let bytes = files.get(name).filter(|bytes| length_ok(bytes.len()))?;
         used.insert(name.to_string());
@@ -305,6 +305,22 @@ mod tests {
         assert_eq!(e["bins"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap()).sum::<u64>(), 7);
         assert_eq!((&r["badBlocks"]["total"], &r["badBlocks"]["later"]), (&json!(1), &json!(0)));
         assert_eq!(r["flashIds"][1]["hex"], json!("2CC30832EA300000"));
+    }
+
+    #[test]
+    fn e27t_super_blocks_do_not_follow_the_shown_block_count() {
+        // The layout of a recorded E27T: 16 chip enables on 4 channels, 2 dies each, 2,430 pages and 7,320 blocks.
+        let mut page = vec![0u8; 4096];
+        page[..4].copy_from_slice(&[16, 4, 4, 0x98]);
+        page[0x06] = 3;
+        page[0x08..0x0A].copy_from_slice(&2430u16.to_le_bytes());
+        page[0x0A..0x0C].copy_from_slice(&7320u16.to_le_bytes());
+        page[0x0E] = 2;
+        page[0x20..0x22].copy_from_slice(&[0xFF, 0xFF]);
+        page[0x190..0x196].copy_from_slice(b"PS5027");
+        let r = run(&[file("e12_sysinfo.bin", page.clone()), file("e13_ec.bin", vec![0u8; 4096])]);
+        assert_eq!(r["eraseCounts"]["expectedBlocks"], json!(1215), "{r}");
+        assert_eq!((&r["components"]["settings"]["blocksPerCe"], &r["components"]["settings"]["pagesPerBlock"]), (&json!(7320), &json!(2430)), "{r}");
     }
 
     #[test]

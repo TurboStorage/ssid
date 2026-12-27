@@ -15,6 +15,7 @@
     <script src="drive-sanitize.js"></script>
     <script src="erase-counts.js"></script>
     <script src="drive-ways.js"></script>
+    <script src="maker-reads.js"></script>
     <script src="drive-detail.js"></script>
     <script src="settings.js"></script>
   </head>
@@ -26,7 +27,7 @@
       <details class="menu">
         <summary data-tip-side="right" data-tip-title="Open" data-tip-text="Look at a saved report or capture. No drive is read."><svg class="ui-i" data-i="folder-open"></svg><span>Open</span></summary>
         <div class="menu-panel ui-float ui-menu">
-          <label class="menu-item" for="component-file">Import VLO files<small>One .txt report, or every file of a run for bad blocks and erase counts</small><input id="component-file" class="file-input" type="file" accept=".txt,.bin,text/plain" multiple /></label>
+          <label class="menu-item" for="component-file">Import files<small>One VLO .txt report, every file of a VLO run, or one .bin with a flash parameter page, Phison firmware or SandForce settings</small><input id="component-file" class="file-input" type="file" accept=".txt,.bin,text/plain" multiple /></label>
           <label class="menu-item" for="binary-file">Open .ssid capture<small>A saved capture, up to 32 KiB. No drive is read.</small><input id="binary-file" class="file-input" type="file" accept=".ssid" /></label>
           <label class="menu-item" for="hex-file">View a .bin file as hex<small>Stays in this app and out of every report, up to 16 MiB</small><input id="hex-file" class="file-input" type="file" accept=".bin" /></label>
         </div>
@@ -375,7 +376,9 @@
         return row;
       }
 
-      /* The button for the read that SSID never starts by itself, and the line beside it: what goes out, and what is not known about it. */
+      /* The button for a read that SSID never starts by itself, and the line beside it: what goes out, and what is not known about it. */
+      const LAYOUT_ASK = { read: "layout", button: "Read the flash layout", reading: "Reading the flash layout" }, FLASH_ASK = { read: "flashId", button: "Read the flash ID", reading: "Reading the flash ID" };
+      const FIXED_REQUEST = "SSID first sends the drive a request whose effect is not known, then reads one page.";
       const clockTime = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       /* What to do first when the computer runs from this drive, or can: Linux does not say what is mounted from a pool. */
       function saveFirst(disk) {
@@ -383,34 +386,50 @@
         const runs = [disk, ...(state.liveDisks || []).filter((other) => /^nvme/.test(disk.linuxDevice || "") && same(other))].some((other) => other.boot || other.system);
         return runs || disk.pools?.length ? " This computer " + (runs ? "runs" : "may run") + " from this drive, so save your work first: the PC may freeze." : "";
       }
-      function pressLine(disk, live) {
-        const line = uiNode("span", "id-line"), button = uiNode("button", "", "Read the flash layout");
-        button.type = "button";
-        button.addEventListener("click", () => readOnPress(disk, live));
-        line.append(button, uiNode("span", "", "SSID first sends the drive a request whose effect is not known, then reads one page."
-          + (live.askedAt ? " It was already sent at " + clockTime(live.askedAt) + ", and the drive may have received it." : "")
-          + saveFirst(disk)));
-        return line;
+      function askFor(disk, live) {
+        const layout = live.status === "offer", untried = !layout && !live.flashId?.tried;
+        const line = (untried ? "Experimental on this controller and system: not tried on a real drive yet. " : "") + FIXED_REQUEST;
+        const asked = live.flashId?.askedAt ? " It was already sent at " + clockTime(live.flashId.askedAt) + ", and the drive may have received it." : "";
+        return { ...(layout ? LAYOUT_ASK : FLASH_ASK), line: line + asked + saveFirst(disk) };
       }
-      /* One press of the button. Only this sends the request. */
+      const flashName = (id) => id?.name ? id.name + (id.experimental ? " (experimental)" : "") : "";
+      /* Said after a family whose name nothing but VLO's program gives. */
+      const uncheckedWords = (id, settings) => (id?.name ? id.codeOnly : settings?.nandFamilyCodeOnly) ? ", from VLO's rules, not checked with a real chip" : "";
+      /* The flash ID, one line that says why there is none, or the button. */
+      function flashIdFacts(data, facts, fact) {
+        const id = data.flashId, ask = data.flashAsk || FLASH_ASK;
+        if (id?.ok === true) fact("Flash ID", id.hex + (id.experimental ? " (experimental)" : ""));
+        else if (id?.error || id?.reading) facts.append(uiNode("span", "id-line", id.error || ask.reading));
+        else if (id?.offer && data.askFlashId) {
+          const line = uiNode("span", "id-line"), button = uiNode("button", "", ask.button);
+          button.type = "button";
+          button.addEventListener("click", data.askFlashId);
+          line.append(button, uiNode("span", "", ask.line));
+          facts.append(line);
+        }
+      }
+      /* One press of the button, for the read it names. Only this sends one of those reads. */
       async function readOnPress(disk, live) {
         if (state.checks.has(disk.controllerToken)) return void showError("SSID is checking this drive. Press the button again when that is done.");
-        live.press = { reading: true };
+        const read = askFor(disk, live).read;
+        live.flashId = { ok: false, reading: true };
         state.readingChanged?.(live);
         try {
-          const told = await window.__TAURI__.core.invoke("ssid_read_on_press", { token: disk.controllerToken, read: "layout" });
+          const told = await window.__TAURI__.core.invoke("ssid_read_on_press", { token: disk.controllerToken, read });
           // The whole layout, or a page SSID does not know, takes the place of the offer.
           if (told.status) {
             keepUnknownPage(disk.controllerToken, told);
             delete live.reason;
-            delete live.press;
             Object.assign(live, told);
-          } else live.press = { error: told.error };
+            if (!told.flashId) delete live.flashId;
+          } else live.flashId = told;
         } catch (error) {
-          live.press = { error: "The flash layout was not read. " + String(error?.message || error) };
+          live.flashId = { ok: false, error: (read === "layout" ? "The flash layout was not read. " : "The flash ID was not read. ") + String(error?.message || error) };
         }
-        if (live.press) live.reason = live.press.error;
+        // The offer is used up, so no place says any more that the read waits for its button.
+        if (live.status === "offer") live.reason = live.flashId.error;
         state.readingChanged?.(live);
+        renderStatus();
       }
 
       /* The drive outline with its specs in the parts, and the blocks of the chosen flash die below it. */
@@ -423,7 +442,7 @@
         const perChannel = channels && ce && ce % channels === 0 ? ce / channels : null;
         const dies = ce && perCe && Number.isSafeInteger(ce * perCe) ? ce * perCe : null;
         const perCeBlocks = countValue(data.blocksPerCe), blocksPerDie = perCeBlocks && perCe && perCeBlocks % perCe === 0 ? perCeBlocks / perCe : null;
-        const cycles = data.peLimit || data.onfiCycles, waiting = data.unread ? "Not read yet" : "Not reported";
+        const cycles = data.peLimit || data.onfiCycles, waiting = data.unread ? "Not read yet" : data.missing || "Not reported";
         const rows = (pairs) => { const known = pairs.filter((pair) => pair[1]).map(([key, value]) => [key, /firmware/i.test(key) ? String(value) : fmt(value)]); return known; };
         const noDram = data.dramType === "None", hasDram = !!(data.dramType || data.dramSizeMb), hasFlash = !!(data.nandManufacturer || data.cellType || dies || channels);
         const controllerRows = rows([["CPU clock", data.cpuClk && (/[a-z]/i.test(data.cpuClk) ? data.cpuClk : "CPU " + fmt(data.cpuClk))], ["Controller firmware", data.controllerFirmware], ["Drive firmware", data.driveFirmware !== data.controllerFirmware && data.driveFirmware]]);
@@ -451,8 +470,8 @@
         if (perChannel) facts.append(uiNode("span", "", channels + " channels × " + perChannel + " chip enables" + (perCe ? " × " + perCe + (perCe === 1 ? " die" : " dies") : "") + ", split evenly"));
         if (shape.kind === "m2") facts.append(DriveDetail.describe(uiNode("span", "", "Typical board"), "Typical board"));
         if (data.nandPart) fact("Part", data.nandPart);
-        if (data.nandFamily) fact("Family", data.nandFamily);
-        if (data.press) facts.append(data.press);
+        if (data.nandFamily || data.nandFamilyNote) fact("Family", data.nandFamily ? data.nandFamily + (data.familyMatched ? " (matched from the layout)" : "") + (data.familyUnchecked || "") : data.nandFamilyNote);
+        flashIdFacts(data, facts, fact);
         if (data.interleave) fact("Interleave", fmt(data.interleave) + "-way");
         if (data.planes) fact(data.planeBits ? "Addressable planes" : "Planes per die", fmt(data.planes));
         if (data.onfiCycles && data.peLimit) fact("Maker's rating", fmt(Number(data.onfiCycles)) + " erases");
@@ -488,7 +507,7 @@
       /* Why a drive has no Check SSD, and what does work. */
       function noController(disk) {
         const bridge = disk.usbBridge, instead = "Put the drive in an M.2 slot, or open a VLO report for it.";
-        if (!bridge) return { message: "SSID reads the controller in NVMe drives only", detail: "To see the flash in this drive, open a VLO report for it." };
+        if (!bridge) return { message: "A check reads NVMe drives only", detail: disk.runToken ? "The reads further down can show the flash of this drive." : "To see the flash in this drive, open a VLO report for it." };
         if (/administrator/.test(disk.driver?.reason || "")) return { message: "The drive in this USB adapter needs administrator rights", detail: disk.linuxDevice ? "Allow administrator access to see its name, health and flash." : "Restart SSID as administrator to see its name, health and flash." };
         if (/stopped answering/.test(disk.driver?.reason || "")) return { message: "The USB adapter stopped answering", detail: "SSID sends it nothing more. Unplug it, plug it in again and press Refresh." };
         if (!disk.driver?.route) return { message: "No NVMe drive answered through this USB adapter", detail: "It may hold a SATA drive. For an NVMe drive, use an M.2 slot or open a VLO report for it." };
@@ -509,18 +528,20 @@
         if (live && live.status === "live") {
           const c = live.components || {}, st = c.settings || {}, first = (Array.isArray(c.nand) && c.nand[0]) || {}, borrowed = Number(st.hostMemoryMB) || null, noDram = st.dramless === true || !!borrowed;
           return hardwareView({ ...base, controller: c.controller || base.controller, controllerFirmware: c.firmware, cpuClk: Number(st.cpuMHz) ? st.cpuMHz + " MHz" : "",
-            channels: c.channels, chipEnables: c.channels && c.ces_per_channel ? c.channels * c.ces_per_channel : null, diesPerCe: c.dies_per_ce, interleave: c.ces_per_channel || null, planes: st.planesPerDie || null,
-            nandManufacturer: first.maker || st.nandMaker, nandFamily: st.nandFamily, cellType: st.cellType, peLimit: st.cycleLimit, blocksPerCe: st.blocksPerCe, pagesPerBlock: st.pagesPerBlock,
-            flashMTs: st.flashMTs, flashClockMhz: Number(st.flashMHz) || null,
+            channels: c.channels, chipEnables: c.channels && c.ces_per_channel ? c.channels * c.ces_per_channel : null, diesPerCe: c.dies_per_ce, interleave: c.ces_per_channel || null, planes: st.planesPerDie || live.flashId?.planesPerDie || null,
+            nandManufacturer: first.maker || st.nandMaker, nandFamily: flashName(live.flashId) || st.nandFamily, familyMatched: !live.flashId?.name && !!st.layoutPage, familyUnchecked: uncheckedWords(live.flashId, st), nandFamilyNote: st.nandFamilyNote, cellType: st.cellType, peLimit: st.cycleLimit, blocksPerCe: st.blocksPerCe, pagesPerBlock: st.pagesPerBlock,
+            flashMTs: st.flashMTs, flashClockMhz: Number(st.flashMHz) || null, flashId: live.flashId, flashAsk: askFor(disk, live), askFlashId: disk.controllerToken ? () => readOnPress(disk, live) : null,
             dramType: noDram ? "None" : st.dramType, dramNote: hostMemoryWord(disk, result), dramSizeMb: Number(st.dramSizeMB) || null, dramClockMhz: Number(st.dramMHz) || null,
             message: "The controller did not report its flash layout" }, (c.experimental ? "Experimental: SSID has had too little testing on this controller, so its values can still be wrong. " : "") + "Read from the controller" + (live.readAt ? " at " + clockTime(live.readAt) : result.readAt ? " at " + result.readAt : ""));
         }
-        const waits = live?.status === "offer", press = !waits || !disk.controllerToken || live.press?.error ? null : live.press?.reading ? uiNode("span", "id-line", "Reading the flash layout") : pressLine(disk, live);
-        if (saved && typeof saved === "object") return hardwareView({ ...base, ...saved, press: live?.press?.error ? uiNode("span", "id-line", live.press.error) : press, flashMTs: saved.flashReadMtS }, "Matched capture, " + (saved.capturedAt || "date unknown"));
-        if (waits) {
-          const failed = live.press?.error;
-          return hardwareView({ ...base, press, unread: !failed, message: failed ? "The flash layout was not read" : "A check does not ask for this drive's flash layout",
-            detail: failed ? failed.replace(/^The flash layout was not read\. /, "") : "Health and encryption were read and are shown below." }, "");
+        const asks = live?.status === "offer" ? { flashId: live.flashId, flashAsk: askFor(disk, live), askFlashId: disk.controllerToken ? () => readOnPress(disk, live) : null } : {};
+        if (saved && typeof saved === "object") return hardwareView({ ...base, ...saved, ...asks, flashMTs: saved.flashReadMtS }, "Matched capture, " + (saved.capturedAt || "date unknown"));
+        base.missing = DriveWays.flashMissing(result);
+        if (live && live.status === "offer") {
+          const id = live.flashId || {};
+          return hardwareView({ ...base, ...asks, unread: !id.error, flashId: id.error ? null : id,
+            message: id.error ? "The flash layout was not read" : "A check does not ask for this drive's flash layout",
+            detail: id.error ? id.error.replace(/^The flash layout was not read\. /, "") : "The rest of the check is shown below." }, "");
         }
         const told = live && live.reason, reason = /^This account may not read/.test(told || "") ? "administrator-required" : told;
         if (live && live.status === "unknown-page") {
@@ -534,8 +555,8 @@
           }
           return view;
         }
-        const view = hardwareView({ ...base, unread: reason === "administrator-required", message: reason === "administrator-required" ? (LINUX ? "Linux" : "Windows") + " blocked the memory and flash read" : "This drive does not report flash details",
-          detail: reason === "administrator-required" ? "Health and encryption were read and are shown below. The flash map needs " + (LINUX ? "administrator access." : "SSID to run as administrator.") : reason || (DriveWays.noFlashRead(disk) ? "No read is known for its flash chips, memory or erase counts. SSID still shows its health and standard pages." : "SSID has no read for this controller yet. A VLO report can fill it in.") }, "");
+        const view = hardwareView({ ...base, unread: reason === "administrator-required", message: reason === "administrator-required" ? (LINUX ? "Linux" : "Windows") + " blocked the memory and flash read" : reason ? "The flash layout was not read" : "A check does not read this drive's flash",
+          detail: reason === "administrator-required" ? "The rest of the check is shown below. The flash map needs " + (LINUX ? "administrator access." : "SSID to run as administrator.") : reason || DriveWays.noFlashYet(disk, MakerReads.made(disk.controllerToken || disk.runToken)) }, "");
         if (reason === "administrator-required") {
           const restart = uiNode("button", "restart-admin", ADMIN_WORD);
           restart.type = "button";
@@ -609,13 +630,16 @@
         return state.checks.get(token);
       }
 
+      const ownTile = tile;
       function healthRow(smart, disk) {
+        // Every value of an old reading says from when it is.
+        const tile = (label, value, share, note, tone, color) => ownTile(label, value, share, smart?.ok === true && disk?.smartOld ? readSince(disk) : note, tone, color);
         const row = uiNode("section", "tiles health-row ui-readouts");
         row.dataset.export = "exclude";
         row.setAttribute("aria-label", "Drive health");
         if (disk?.ata && smart?.ok !== true) {
-          const a = disk.ata, trouble = driveTrouble(disk), count = (n) => n == null ? "Not told" : wholeNumber(n);
-          row.append(tile("Health", healthWord(disk), null, trouble ? "Reported by the system" : healthOf(disk).bySystem ? (disk.linuxDevice ? "Linux" : "Windows") + " says so" : "The drive gives values only", trouble ? "bad" : ""), tile("Temperature", a.temperatureC == null ? "Not told" : a.temperatureC + " °C", a.temperatureC, a.temperatureC == null ? "" : "When the drives were listed", a.temperatureC == null ? "" : heatTone(disk, a)),
+          const a = disk.ata, trouble = driveTrouble(disk), count = (n) => n == null ? "Not reported" : wholeNumber(n);
+          row.append(tile("Health", healthWord(disk), null, trouble ? "Reported by the system" : healthOf(disk).bySystem ? (disk.linuxDevice ? "Linux" : "Windows") + " says so" : "The drive gives values only", trouble ? "bad" : ""), tile("Temperature", a.temperatureC == null ? "Not reported" : a.temperatureC + " °C", a.temperatureC, a.temperatureC == null ? "" : "When the drives were listed", a.temperatureC == null ? "" : heatTone(disk, a)),
             tile("Hours on", count(a.powerOnHours), null, a.powerOnHours == null ? "" : "About " + wholeNumber(Math.round(a.powerOnHours / 24)) + " days"), tile("Power cycles", count(a.powerCycles), null, ""),
             tile("Remapped sectors", count(a.remapped), null, a.remapped ? "Worn or bad flash it replaced" : "", a.remapped ? "warn" : ""), tile("Size", driveSize(disk.sizeBytes), null, "Disk " + disk.diskNumber), tile("Connection", linkText(disk) || "Unknown", null, ""), tile("Firmware", String(unavailable(disk.firmware)), null, ""));
           return row;
@@ -690,11 +714,11 @@
         if (checkable.length) top.append(all);
         const tiles = uiNode("div", "tiles home-tiles ui-readouts");
         tiles.append(
-          tile("Healthy", healthy + " of " + disks.length, disks.length ? healthy / disks.length * 100 : null, disks.some(driveTrouble) ? troubleText(disks) : healthy === disks.length && !saidNames(disks) ? "Every drive reports healthy" : [erasingNames(disks) && "Erasing: " + erasingNames(disks), oldNames(disks) && "Old: " + oldNames(disks), saidNames(disks) && "Only " + (disks.some((disk) => disk.linuxDevice) ? "Linux" : "Windows") + " says so: " + saidNames(disks), unreadNames(disks) && "Not read: " + unreadNames(disks)].filter(Boolean).join(". "), disks.some(driveTrouble) ? "bad" : "on"),
+          tile("Healthy", healthy + " of " + disks.length, disks.length ? healthy / disks.length * 100 : null, disks.some(driveTrouble) ? troubleText(disks) : healthy === disks.length && !saidNames(disks) ? "Every drive reports healthy" : [erasingNames(disks) && "Erasing: " + erasingNames(disks), oldNames(disks) && "Old: " + oldNames(disks), saidNames(disks) && "Only " + (disks.some((disk) => disk.linuxDevice) ? "Linux" : "Windows") + " says so: " + saidNames(disks), unreadNames(disks) && "Not read: " + unreadNames(disks)].filter(Boolean).join("; "), disks.some(driveTrouble) ? "bad" : "on"),
           hottestTile(),
-          tile("Most life used", worn ? worn.smart.percentageUsed + "%" : "Not read", worn?.smart.percentageUsed, worn ? driveName(worn) + " " + worn.model : "", worn ? wearTone(worn.smart.percentageUsed) : ""),
-          tile("Written", read.length ? terabytes(written) : "Not read", written + readBytes ? written / (written + readBytes) * 100 : null, read.length ? terabytes(readBytes) + " read, " + read.length + " of " + disks.length + " drives" : "", "", "write"),
-          tile("Below full link speed", String(slow.length), null, slow.length ? "Could run faster: " + slow.map(driveName).join(", ") : disks.some((disk) => !disk.currentLinkSpeed && /nvme/i.test(disk.bus || "")) ? "Not every drive shows its link" : "Every link runs at its best", slow.length ? "warn" : "on"));
+          tile("Most life used", worn ? worn.smart.percentageUsed + "%" : "Not read", worn?.smart.percentageUsed, worn ? driveName(worn) + " " + worn.model + (worn.smartOld ? ", old value" : "") : "", worn ? wearTone(worn.smart.percentageUsed) : ""),
+          tile("Written", read.length ? terabytes(written) : "Not read", written + readBytes ? written / (written + readBytes) * 100 : null, read.length ? terabytes(readBytes) + " read, " + read.length + " of " + disks.length + " drives" + (read.some((disk) => disk.smartOld) ? ", some old" : "") : "", "", "write"),
+          tile("Below full link speed", disks.some(DriveWays.linkShown) ? String(slow.length) : "Not reported", null, !disks.some(DriveWays.linkShown) ? "No drive shows a PCIe link" : slow.length ? "Could run faster: " + slow.map(driveName).join(", ") : disks.some((disk) => !DriveWays.linkShown(disk) && /nvme/i.test(disk.bus || "")) ? "Not every drive shows its link" : "Every link runs at its best", slow.length ? "warn" : disks.some(DriveWays.linkShown) ? "on" : ""));
         home.append(top, tiles, list);
         const labels = uiNode("div", "inventory-row labels");
         for (const [caption, cls] of [["Drive"], [""], ["Model"], ["Firmware", "wide"], ["Size", "right"], ["Link", "link-cell"], ["Life used"], ["Temp", "right"], ["Spare", "right"], ["Hours", "right"], ["Written", "right"], ["Read", "right"], ["Cycles", "right wide"], ["Errors", "right wide"], ["Health"]]) {
@@ -704,7 +728,7 @@
         }
         list.append(labels);
         disks.forEach((disk, index) => {
-          const row = uiNode("button", "inventory-row"), type = uiNode("span"), link = uiNode("span", "link-now link-cell"), smart = smartOf(disk);
+          const row = uiNode("button", "inventory-row" + (disk.smartOld ? " old-values" : "")), type = uiNode("span"), link = uiNode("span", "link-now link-cell"), smart = smartOf(disk);
           row.type = "button";
           type.className = "drive-type";
           type.append(DriveArt.icon(driveShape(disk).kind, 54, 18));
@@ -721,11 +745,13 @@
           model.append(uiNode("b", "", String(unavailable(disk.model))), uiNode("small", "", DriveWays.driver(disk).name));
           model.title = String(unavailable(disk.model)) + ". " + DriveWays.driver(disk).path;
           row.append(uiNode("strong", "", driveName(disk)), type, model, uiNode("span", "wide", String(unavailable(disk.firmware))), cell(driveSize(disk.sizeBytes)), link);
-          if (smart) row.append(life, smart.temperatureC == null ? cell("Unknown", "none") : cell(Settings.warm(smart.temperatureC + " °C"), disk.smartOld ? "none" : "temp-now " + markOf(heatTone(disk))), cell(smart.availableSparePercent + "%", markOf(spareTone(smart))), cell(wholeNumber(smart.powerOnHours)),
+          if (smart) row.append(life, smart.temperatureC == null ? cell("Unknown", "none") : cell(Settings.warm(smart.temperatureC + " °C"), disk.smartOld ? "" : "temp-now " + markOf(heatTone(disk))), cell(smart.availableSparePercent + "%", markOf(spareTone(smart))), cell(wholeNumber(smart.powerOnHours)),
             cell(terabytes(smart.hostWrittenBytes)), cell(terabytes(smart.hostReadBytes)), cell(wholeNumber(smart.powerCycles), "wide"), cell(wholeNumber(smart.mediaErrors), "wide" + (Number(smart.mediaErrors) ? " mark-bad" : "")));
           else if (disk.ata) {
-            const a = disk.ata, none = (cls) => cell("Not told", "none" + (cls ? " " + cls : "")), count = (n, cls) => n == null ? none(cls) : cell(wholeNumber(n), cls);
-            row.append(uiNode("span", "none", "Not told"), a.temperatureC == null ? none() : cell(Settings.warm(a.temperatureC + " °C"), "temp-now " + markOf(heatTone(disk, a))), none(), count(a.powerOnHours), none(), none(), count(a.powerCycles, "wide"), none("wide"));
+            const a = disk.ata, count = (n, cls) => n == null ? none(cls) : cell(wholeNumber(n), cls);
+            // The words stand in the wide first column. The narrow ones have a dash that says the same when pointed at or read aloud.
+            const none = (cls) => { const mark = cell("\u2013", "none" + (cls ? " " + cls : "")); mark.title = "Not reported"; mark.setAttribute("role", "img"); mark.setAttribute("aria-label", "Not reported"); return mark; };
+            row.append(uiNode("span", "none", "Not reported"), a.temperatureC == null ? none() : cell(Settings.warm(a.temperatureC + " °C"), "temp-now " + markOf(heatTone(disk, a))), none(), count(a.powerOnHours), none(), none(), count(a.powerCycles, "wide"), none("wide"));
           }
           else row.append(uiNode("span", "none no-log", "No health log was read"));
           row.append(healthCell(disk));
@@ -743,12 +769,12 @@
           for (const row of rows) {
             const line = uiNode("div", "bars-row"), plot = uiNode("span", "bars-plot");
             row.values.forEach((value, i) => plot.append(meter(peak && Number(value) ? Number(value) / peak * 100 : null, colors[i])));
-            line.append(uiNode("strong", "", row.name), row.text ? plot : uiNode("span", "none", row.missing || "Not read"), uiNode("span", "bars-text", row.text || ""));
+            line.append(uiNode("strong", "", row.name), row.text ? plot : uiNode("span", "none", row.missing || "Not read"), uiNode("span", "bars-text", (row.text || "") + (row.text && row.old ? ", old" : "")));
             panel.append(line);
           }
           charts.append(panel);
         };
-        chart("Data moved", ["Written", "Read"], ["write", "read"], disks.map((disk) => { const v = smartOf(disk); return { name: driveName(disk), values: v ? [v.hostWrittenBytes, v.hostReadBytes] : [], text: v ? terabytes(v.hostWrittenBytes) + " / " + terabytes(v.hostReadBytes) : "", missing: disk.ata ? "Not told" : "" }; }));
+        chart("Data moved", ["Written", "Read"], ["write", "read"], disks.map((disk) => { const v = smartOf(disk); return { name: driveName(disk), values: v ? [v.hostWrittenBytes, v.hostReadBytes] : [], text: v ? terabytes(v.hostWrittenBytes) + " / " + terabytes(v.hostReadBytes) : "", old: disk.smartOld, missing: disk.ata ? "Not reported" : "" }; }));
         chart("PCIe limit", ["Now", "Drive can do"], ["link", "link k-soft"], disks.map((disk) => {
           const now = (LANE_GBS[disk.currentLinkSpeed] || 0) * (Number(disk.currentLinkWidth) || 0), can = (LANE_GBS[disk.maxLinkSpeed] || 0) * (Number(disk.maxLinkWidth) || 0);
           return { name: driveName(disk), values: [now, can], text: now ? now.toFixed(1) + " / " + (can || now).toFixed(1) + " GB/s" : "", missing: /^s?ata$/i.test(disk.bus || "") ? "NVMe only" : "" };
@@ -756,9 +782,9 @@
         chart("Flash speed", ["MT/s", "Limit"], ["flash", "flash k-soft"], disks.map((disk) => {
           const facts = DriveDetail.flashFacts(disk, state.readings.get(disk.controllerToken)), limit = facts.spec?.limit;
           return { name: driveName(disk), values: facts.mts ? [facts.mts, limit] : [], text: facts.mts ? wholeNumber(facts.mts) + (limit ? " / " + wholeNumber(limit) : "") : "",
-            missing: !disk.controllerToken ? "NVMe only" : state.checks.has(disk.controllerToken) ? "Checking" : state.readings.has(disk.controllerToken) ? "Not reported" : "Not checked" };
+            missing: !disk.controllerToken ? "NVMe only" : state.checks.has(disk.controllerToken) ? "Checking" : DriveWays.flashMissing(state.readings.get(disk.controllerToken)) };
         }));
-        chart("Time powered on", ["Hours"], ["ctrl"], disks.map((disk) => { const hours = (smartOf(disk) || disk.ata)?.powerOnHours; return { name: driveName(disk), values: hours == null ? [] : [hours], text: hours == null ? "" : wholeNumber(hours) + " h", missing: disk.ata ? "Not told" : "" }; }));
+        chart("Time powered on", ["Hours"], ["ctrl"], disks.map((disk) => { const hours = (smartOf(disk) || disk.ata)?.powerOnHours; return { name: driveName(disk), values: hours == null ? [] : [hours], text: hours == null ? "" : wholeNumber(hours) + " h", old: disk.smartOld, missing: disk.ata ? "Not reported" : "" }; }));
         home.append(charts);
         if (Settings.get("tempChart") && read.some((disk) => disk.smart.temperatureC != null)) home.append(DriveTemps.chart(tempDrives, { range: state.tempRange, onRange: (length) => { state.tempRange = length; }, degrees: () => Settings.get("degrees"), tip: DriveDetail.tipIcon("Temperatures") }));
       }
@@ -829,6 +855,7 @@
         while (state.liveLoading) await new Promise((done) => setTimeout(done, 100));
         void loadLiveInventory();
       }
+      function flashAbout(disk) { return { result: state.readings.get(disk.controllerToken), byMaker: MakerReads.flashFound(disk.controllerToken || disk.runToken) }; }
       function renderStatus() {
         const disks = state.liveDisks, strip = $("status-strip"), chosen = disks[state.liveSelectedIndex];
         strip.replaceChildren();
@@ -841,7 +868,7 @@
           if (!bad.length && sure && erasingNames(disks)) item("", "Erasing", erasingNames(disks));
           if (!bad.length && sure && oldNames(disks)) item("off", "Old values", oldNames(disks));
           if (!bad.length && sure && unreadNames(disks)) item("off", "Not read", unreadNames(disks));
-          item("", "Flash read", state.checks.size ? "running" : [...state.readings.values()].filter((result) => result.smiComponents?.reason !== "administrator-required" && result.smiComponents?.status !== "offer").length + " of " + disks.filter((disk) => disk.controllerToken).length);
+          item("", "Flash read", state.checks.size ? "running" : DriveWays.flashCount(disks, flashAbout));
           const when = new Date(state.liveObservedAt);
           if (state.liveObservedAt && !Number.isNaN(when.getTime())) item("", "List read", when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
         }
@@ -883,7 +910,7 @@
           button.setAttribute("aria-label", [driveName(disk), String(unavailable(disk.model)), typeof disk.sizeBytes === "number" ? gb(disk.sizeBytes) : "", "Disk " + unavailable(disk.diskNumber), system ? "System disk" : "Data disk", healthOf(disk).badge || healthOf(disk).word, chosen ? "Selected" : "Not selected"].filter(Boolean).join(". "));
           button.dataset.tipTitle = driveName(disk) + " " + unavailable(disk.model);
           button.dataset.tipText = [driveSize(disk.sizeBytes) + (linkText(disk) ? ", " + linkText(disk) : "") + (linkCanDoMore(disk) ? ", can do PCIe " + disk.maxLinkSpeed + ".0" : ""), (driveTrouble(disk) ? healthOf(disk).badge : "Health: " + healthOf(disk).word) + (smart ? ", " + smart.percentageUsed + "% of its life used" : ""),
-            disk.controllerToken ? state.readings.has(disk.controllerToken) ? "Checked at " + state.readings.get(disk.controllerToken).readAt : "Open it and press Check SSD to see inside" : disk.usbBridge ? noController(disk).message : "SSID sees inside NVMe drives only"].join("\n");
+            disk.controllerToken ? state.readings.has(disk.controllerToken) ? "Checked at " + state.readings.get(disk.controllerToken).readAt : "Open it and press Check SSD to see inside" : disk.usbBridge ? noController(disk).message : "A check reads NVMe drives only"].join("\n");
           if (state.checks.has(disk.controllerToken)) button.classList.add("reading");
           const warmth = smart || disk.ata, known = warmth?.temperatureC != null && !disk.smartOld, quiet = healthOf(disk).unread || healthOf(disk).old, wear = smart ? wearTone(smart.percentageUsed) : "on", trouble = driveTrouble(disk);
           const temp = card(button, driveName(disk), DriveArt.icon(driveShape(disk).kind, 54, 18), trouble && !(known && healthOf(disk).onlyHot) ? healthWord(disk) : known ? Settings.warm(warmth.temperatureC + " °C") : quiet ? healthWord(disk) : "", String(unavailable(disk.model)), smart ? smart.percentageUsed : null, driveSize(disk.sizeBytes), linkText(disk), wear === "on" ? "ctrl" : wear);
@@ -2114,8 +2141,7 @@
         const found = matchTool(disk), chosen = (!found || found.how === "general") && MAKER_CHOICES.find((entry) => entry[0] === downloads.chosen.get(runToken(disk)));
         return chosen ? { key: chosen[0], chip: chosen[1], how: "chosen" } : found;
       }
-      /* The SATA tool unlocks an S11 before it reads, so it only runs when the firmware names another Phison controller. */
-      const toolSuits = (key, disk) => RUNNABLE.get(key)?.includes(disk.bus) && (key !== "phison_flash_id" || /^S[589A]F/i.test(String(disk.firmware || "").trim()));
+      const toolSuits = (key, disk) => RUNNABLE.get(key)?.includes(disk.bus);
       function makerChoices(disk) {
         const found = matchTool(disk);
         // The maker tools for USB and SATA drives do not know an NVMe drive in an adapter.
@@ -2142,9 +2168,9 @@
       const DOWNLOAD_MAKERS = [
         ["Phison", "PS", [
           ["phison_nvme_flash_id2", "NVMe flash ID", "read", "E7 E8 E12 E13 E16 E18 E19 E21 E26 E27 E28 E31 S12 S17"],
-          ["phison_flash_id", "SATA flash ID", "read", "S5 S8 S9 S10 S11"],
+          ["phison_flash_id", "SATA flash ID", "read", "S5 S8 S9 S10 S11", "Writes to a sector"],
           ["phison_usb_pssd_flash_id", "USB flash ID", "read", "U17 U18"],
-          ["phison_s12_flash_id", "SATA flash ID", "read", "S12 S17", "Unlocked drives"],
+          ["phison_s12_flash_id", "SATA flash ID", "read", "S12 S17", "Writes to a sector"],
           ["phison_e7_flash_id", "NVMe flash ID", "read", "E7 to E31", "Unlocked drives"],
           ["phison_nvme_flash_id", "NVMe flash ID", "read", "E7 E8 E12 E13", "Old version"],
           ["phison_fw_info", "Firmware file info", "file", ""],
@@ -2159,7 +2185,7 @@
         ]],
         ["Silicon Motion", "SM", [
           ["smi_nvme_flash_id", "NVMe flash ID", "read", "NVMe"],
-          ["smi_flash_id", "SATA flash ID", "read", "SATA PATA CF SD"],
+          ["smi_flash_id", "SATA flash ID", "read", "SATA PATA CF SD", "Writes to a sector"],
           ["smi_pssd_flash_id", "USB flash ID", "read", "SM2320"],
           ["smi_nvme_drv", "Windows NVMe driver", "write", "NVMe", "Changes this PC"],
         ]],
@@ -2258,7 +2284,7 @@
       const SATA_BUSES = ["SATA", "ATA", "USB"];
       const RUNNABLE = new Map([
         ...["phison_nvme_flash_id2", "smi_nvme_flash_id", "maxio_nvme_fid", "rtl_nvme_flash_id", "innogrit_nvme_flash_id", "tenafe_nvme_flash_id", "mv1160_flash_id"].map((key) => [key, ["NVMe"]]),
-        ...["phison_flash_id", "rtl_flash_id", "jm_id"].map((key) => [key, SATA_BUSES]),
+        ...["rtl_flash_id", "jm_id"].map((key) => [key, SATA_BUSES]),
         ...["phison_usb_pssd_flash_id", "smi_pssd_flash_id"].map((key) => [key, ["USB"]]),
       ]);
       /* Controllers whose own page SSID reads by itself. For these the tool is a second way. */
@@ -2663,6 +2689,7 @@
 
         const n = (v) =>
           typeof v === "number" && Number.isFinite(v) ? v.toLocaleString("en-US") : unavailable(v);
+      const flashIdWords = (id) => id?.ok === true ? id.hex + (id.experimental ? " (experimental)" : "") : id?.error || (id?.offer || id?.reading ? "Not read" : unavailable(null));
         const big = (v) => {
           if (typeof v === "bigint") return v.toLocaleString("en-US");
           if (typeof v === "string" && /^\d+$/.test(v)) {
@@ -2810,7 +2837,8 @@
               ["Controller firmware", unavailable(c.firmware)],
               ...(smiSettings.layoutPage ? [
                 ["NAND maker", unavailable(smiSettings.nandMaker)],
-                ["Flash family", smiSettings.nandFamily ? smiSettings.nandFamily + " (matched from the layout)" : unavailable(null)],
+                ["Flash family", (flashName(result.smiComponents.flashId) && flashName(result.smiComponents.flashId) + uncheckedWords(result.smiComponents.flashId)) || (smiSettings.nandFamily ? smiSettings.nandFamily + " (matched from the layout)" + uncheckedWords(null, smiSettings) : unavailable(smiSettings.nandFamilyNote))],
+                ["Flash ID", flashIdWords(result.smiComponents.flashId)],
                 ["Cell type", unavailable(smiSettings.cellType)],
                 ["Blocks per chip enable", smiCount(smiSettings.blocksPerCe)],
                 ["Pages per block", smiCount(smiSettings.pagesPerBlock)],
@@ -3443,6 +3471,9 @@
           side.append(protectedDetails);
           lanes.append(overview);
           if (disk.ata) lanes.append(DriveDetail.sata(disk.ata));
+          if (runToken(disk)) lanes.append(MakerReads.card(runToken(disk), {
+            invoke: (name, what) => window.__TAURI__.core.invoke(name, what), kv, before: saveFirst(disk), busy: () => state.checks.has(disk.controllerToken),
+            watch: (run) => run, onRead: renderStatus, onError: showError, onSaved: showOk }));
 
           const hasNand = Array.isArray(response.nand) && response.nand.length > 0;
           const hasDram = Array.isArray(response.dram) && response.dram.length > 0;
@@ -4063,7 +4094,7 @@
         const ids = [...new Set(r.flashIds.map((id) => id.hex.match(/../g).join(" ")))];
         kv(componentGroup(flash), [
           ["NAND part", (r.part && r.part.part) || unavailable(null)],
-          ["Flash family", r.labels[0] ? String(r.labels[0]).split(/\s+(?:SLC|MLC|TLC|QLC|PLC)\b/)[0] : st.nandFamily || unavailable(null)],
+          ["Flash family", r.labels[0] ? String(r.labels[0]).split(/\s+(?:SLC|MLC|TLC|QLC|PLC)\b/)[0] : st.nandFamily || st.nandFamilyNote || unavailable(null)],
           ["Flash ID", ids.length === 1 ? ids[0] : ids.length ? ids.length + " different IDs" : unavailable(null)],
           ["Chip enables with this ID", ids.length === 1 ? count(r.flashIds.length) : unavailable(null)],
           ["Maker's cycle rating", r.part ? count(r.part.enduranceCycles) : unavailable(null)],
@@ -4142,6 +4173,10 @@
           event.target.value = "";
           if (!file) return;
           const gen = bumpGeneration();
+          if (picked.length === 1 && !/\.txt$/i.test(file.name || "") && !VLO_FILE_NAMES.test(file.name || "")) {
+            await importFlashFile(file, gen);
+            return;
+          }
           if (picked.length > 1 || /\.bin$/i.test(file.name || "")) {
             await importVloFiles(picked, gen);
             return;
@@ -4168,6 +4203,31 @@
             showError(e.message);
           }
         });
+      }
+      /* A page of a flash chip, a firmware file or saved settings, known by what the file holds. */
+      async function importFlashFile(file, gen) {
+        clearAlert();
+        state.liveSelectedIndex = null;
+        renderLiveDevices();
+        clearDetails("Reading the file…");
+        try {
+          if (!file.size || file.size > 32 * 1024 * 1024) throw new Error("The file must have between 1 byte and 32 MB.");
+          const data = await new Promise((done, failed) => { const reader = new FileReader(); reader.onload = () => done(String(reader.result).split(",")[1] || ""); reader.onerror = () => failed(new Error("The file could not be read.")); reader.readAsDataURL(file); });
+          if (gen !== generation) return;
+          const result = await window.__TAURI__.core.invoke("ssid_describe_file", { name: file.name, data });
+          if (gen !== generation) return;
+          const box = $("live-details"), banner = uiNode("p", "source-banner"), root = uiNode("section", "saved-components ssd-report"), body = uiNode("div", "smi-block");
+          banner.append(uiNode("span", "source-chip imported", "From a file. No drive was read."));
+          body.append(MakerReads.file(result, { kv }));
+          root.append(uiNode("h2", "", file.name), body);
+          box.replaceChildren(banner, root);
+          document.querySelector(".detail").scrollTop = 0;
+          showOk("File read. No drive was read.");
+        } catch (e) {
+          if (gen !== generation) return;
+          clearDetails("No disk selected.");
+          showError(String(e?.message || e));
+        }
       }
       async function importReport(bytes, gen, from) {
         const text = reportText(bytes);
